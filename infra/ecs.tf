@@ -22,9 +22,10 @@ resource "aws_ecs_task_definition" "app" {
 
   container_definitions = jsonencode([
     {
-      name      = var.project_name
-      image     = "${aws_ecr_repository.app.repository_url}:${var.image_tag}"
-      essential = true
+      name                   = var.project_name
+      image                  = "${aws_ecr_repository.app.repository_url}:${var.image_tag}"
+      essential              = true
+      readonlyRootFilesystem = true
 
       portMappings = [
         {
@@ -35,6 +36,10 @@ resource "aws_ecs_task_definition" "app" {
       ]
 
       environment = [
+        {
+          name  = "APP_VERSION"
+          value = var.image_tag
+        },
         {
           name  = "DJANGO_DEBUG"
           value = "False"

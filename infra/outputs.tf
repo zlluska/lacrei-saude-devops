@@ -28,6 +28,16 @@ output "health_endpoint_url" {
   value       = "${var.acm_certificate_arn != "" ? "https://${aws_lb.main.dns_name}" : "https://${aws_cloudfront_distribution.api[0].domain_name}"}/health"
 }
 
+output "health_live_url" {
+  description = "Public HTTPS /health/live liveness probe endpoint URL."
+  value       = "${var.acm_certificate_arn != "" ? "https://${aws_lb.main.dns_name}" : "https://${aws_cloudfront_distribution.api[0].domain_name}"}/health/live"
+}
+
+output "health_ready_url" {
+  description = "Public HTTPS /health/ready readiness probe endpoint URL."
+  value       = "${var.acm_certificate_arn != "" ? "https://${aws_lb.main.dns_name}" : "https://${aws_cloudfront_distribution.api[0].domain_name}"}/health/ready"
+}
+
 output "ecs_cluster_name" {
   description = "Name of the Amazon ECS cluster."
   value       = aws_ecs_cluster.main.name

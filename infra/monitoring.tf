@@ -162,3 +162,43 @@ resource "aws_cloudwatch_dashboard" "main" {
     ]
   })
 }
+
+resource "aws_cloudwatch_query_definition" "api_recent_json_logs" {
+  name            = "${local.name_prefix}/api-recent-json-logs"
+  log_group_names = [aws_cloudwatch_log_group.ecs.name]
+
+  query_string = "fields @timestamp, level, request_id, method, path, status_code, duration_ms, client_ip_masked, message | sort @timestamp desc | limit 50"
+}
+
+resource "aws_cloudwatch_query_definition" "api_latency_and_5xx_stats" {
+  name            = "${local.name_prefix}/api-latency-and-5xx-stats"
+  log_group_names = [aws_cloudwatch_log_group.ecs.name]
+
+  query_string = "filter ispresent(status_code) | stats count(*) as requests, avg(duration_ms) as avg_ms, pct(duration_ms, 95) as p95_ms, sum(status_code >= 500) as errors_5xx by path"
+}
+
+resource "aws_budgets_budget" "monthly_cost_guardrail" {
+  count = var.alert_email != "" ? 1 : 0
+
+  name         = "${local.name_prefix}-monthly-cost-guardrail"
+  budget_type  = "COST"
+  limit_amount = "5"
+  limit_unit   = "USD"
+  time_unit    = "MONTHLY"
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 80
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "ACTUAL"
+    subscriber_email_addresses = [var.alert_email]
+  }
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 100
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "FORECASTED"
+    subscriber_email_addresses = [var.alert_email]
+  }
+}

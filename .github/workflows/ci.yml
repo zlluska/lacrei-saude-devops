@@ -33,20 +33,54 @@ jobs:
           pip install -r requirements-dev.txt
 
       - name: Run Ruff lint
+        id: ruff-lint
         run: ruff check .
 
       - name: Run Ruff format check
+        id: ruff-format
         run: ruff format --check .
 
       - name: Run Bandit security scan
+        id: bandit
         run: bandit -r app health -ll
 
-      - name: Run Django check and tests
+      - name: Run pip-audit dependency scan
+        id: pip-audit
+        run: pip-audit -r requirements.txt
+
+      - name: Run Django system check
+        id: django-check
         env:
           DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY || 'ci-ephemeral-test-secret-key' }}
           DJANGO_DEBUG: "False"
           DJANGO_ALLOWED_HOSTS: "localhost,127.0.0.1,testserver"
-        run: python manage.py check && python manage.py test --verbosity=2
+          APP_VERSION: ${{ github.sha }}
+        run: python manage.py check
+
+      - name: Run automated tests with coverage (>=90%)
+        id: tests-coverage
+        env:
+          DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY || 'ci-ephemeral-test-secret-key' }}
+          DJANGO_DEBUG: "False"
+          DJANGO_ALLOWED_HOSTS: "localhost,127.0.0.1,testserver"
+          APP_VERSION: ${{ github.sha }}
+        run: coverage run manage.py test --verbosity=2 && coverage report --fail-under=90
+
+      - name: Write Quality Gate summary
+        if: always()
+        run: |
+          {
+            echo "## Quality Gate Summary"
+            echo ""
+            echo "| Check | Command | Status |"
+            echo "| :- | :- | :- |"
+            echo "| Ruff Lint | \`ruff check .\` | ${{ steps.ruff-lint.outcome }} |"
+            echo "| Ruff Format | \`ruff format --check .\` | ${{ steps.ruff-format.outcome }} |"
+            echo "| Bandit SAST | \`bandit -r app health -ll\` | ${{ steps.bandit.outcome }} |"
+            echo "| pip-audit SCA | \`pip-audit -r requirements.txt\` | ${{ steps.pip-audit.outcome }} |"
+            echo "| Django Check | \`python manage.py check\` | ${{ steps.django-check.outcome }} |"
+            echo "| Tests & Coverage (>=90%) | \`coverage run manage.py test --verbosity=2 && coverage report --fail-under=90\` | ${{ steps.tests-coverage.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   terraform-validate:
     name: Terraform Format & Validate
@@ -65,13 +99,29 @@ jobs:
           terraform_wrapper: false
 
       - name: Check Terraform formatting
+        id: tf-fmt
         run: terraform fmt -check
 
       - name: Initialize Terraform without backend
+        id: tf-init
         run: terraform init -backend=false
 
       - name: Validate Terraform configuration
+        id: tf-validate
         run: terraform validate
+
+      - name: Write Terraform validation summary
+        if: always()
+        run: |
+          {
+            echo "## Terraform Validation Summary"
+            echo ""
+            echo "| Check | Command | Status |"
+            echo "| :- | :- | :- |"
+            echo "| Format | \`terraform fmt -check\` | ${{ steps.tf-fmt.outcome }} |"
+            echo "| Init (no backend) | \`terraform init -backend=false\` | ${{ steps.tf-init.outcome }} |"
+            echo "| Validate | \`terraform validate\` | ${{ steps.tf-validate.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   docker-build-and-scan:
     name: Docker Build, Smoke Test & Trivy Scan
@@ -92,29 +142,100 @@ jobs:
           push: false
           load: true
           tags: lacrei-saude-devops-api:${{ github.sha }}
+          build-args: APP_VERSION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verify non-root container user
+      - name: Verify non-root container user (UID 10001)
+        id: uid-check
         run: test "$(docker run --rm lacrei-saude-devops-api:${{ github.sha }} id -u)" = "10001"
 
-      - name: Smoke test /health endpoint and inspect logs
+      - name: Smoke test hardened read-only container and inspect JSON logs
+        id: smoke-test
         env:
           DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY || 'ci-ephemeral-smoke-secret-key' }}
+          EXPECTED_VERSION: ${{ github.sha }}
         run: |
           docker run -d --name api-smoke \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
             -p 8000:8000 \
             -e DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" \
             -e DJANGO_DEBUG="False" \
             -e DJANGO_ALLOWED_HOSTS="localhost,127.0.0.1" \
             lacrei-saude-devops-api:${{ github.sha }}
           trap 'docker rm -f api-smoke >/dev/null 2>&1 || true' EXIT
-          sleep 5
-          python3 -c "import json, urllib.request; data = json.loads(urllib.request.urlopen('http://127.0.0.1:8000/health').read()); assert data['status'] == 'ok', data; print(data)"
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          expected_version = os.environ["EXPECTED_VERSION"]
+          base_url = "http://127.0.0.1:8000"
+
+          for attempt in range(20):
+              try:
+                  with urllib.request.urlopen(f"{base_url}/health/live", timeout=2) as resp:
+                      if resp.status == 200:
+                          break
+              except Exception:
+                  if attempt == 19:
+                      raise
+                  time.sleep(0.5)
+
+          def fetch(path: str, req_id: str | None = None) -> tuple[int, dict, str]:
+              headers = {"X-Request-ID": req_id} if req_id else {}
+              req = urllib.request.Request(f"{base_url}{path}", headers=headers)
+              with urllib.request.urlopen(req, timeout=5) as resp:
+                  body = json.loads(resp.read().decode("utf-8"))
+                  resp_req_id = resp.headers.get("X-Request-ID", "")
+                  return resp.status, body, resp_req_id
+
+          status, root_data, root_req_id = fetch("/")
+          assert status == 200, root_data
+          assert root_data["status"] == "operational", root_data
+          assert root_data["version"] == expected_version, root_data
+          assert root_req_id, "Missing X-Request-ID on /"
+
+          custom_id = "ci-smoke-req-001"
+          status, health_data, health_req_id = fetch("/health", req_id=custom_id)
+          assert status == 200, health_data
+          assert health_data["status"] == "ok", health_data
+          assert health_data["version"] == expected_version, health_data
+          assert health_data["checks"]["database"] == "ok", health_data
+          assert health_req_id == custom_id, f"Expected echoed X-Request-ID, got {health_req_id!r}"
+
+          status, live_data, live_req_id = fetch("/health/live")
+          assert status == 200, live_data
+          assert live_data["status"] == "ok", live_data
+          assert live_data["probe"] == "liveness", live_data
+          assert live_data["version"] == expected_version, live_data
+          assert live_req_id, "Missing X-Request-ID on /health/live"
+
+          status, ready_data, ready_req_id = fetch("/health/ready")
+          assert status == 200, ready_data
+          assert ready_data["status"] == "ok", ready_data
+          assert ready_data["probe"] == "readiness", ready_data
+          assert ready_data["version"] == expected_version, ready_data
+          assert ready_data["checks"]["database"] == "ok", ready_data
+          assert isinstance(ready_data.get("db_latency_ms"), (int, float)), ready_data
+          assert ready_req_id, "Missing X-Request-ID on /health/ready"
+
+          print("Smoke test passed:", {
+              "root": root_data,
+              "health": health_data,
+              "live": live_data,
+              "ready": ready_data,
+          })
+          PY
           docker logs api-smoke
           docker rm -f api-smoke
 
       - name: Scan Docker image with Trivy
+        id: trivy-scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: lacrei-saude-devops-api:${{ github.sha }}
@@ -122,6 +243,38 @@ jobs:
           exit-code: "0"
           ignore-unfixed: true
           severity: CRITICAL,HIGH
+
+      - name: Generate CycloneDX SBOM with Trivy
+        id: trivy-sbom
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: lacrei-saude-devops-api:${{ github.sha }}
+          format: cyclonedx
+          output: sbom-cyclonedx.json
+          exit-code: "0"
+          ignore-unfixed: true
+
+      - name: Upload CycloneDX SBOM artifact
+        id: upload-sbom
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: sbom-cyclonedx.json
+          retention-days: 30
+
+      - name: Write Docker hardening and SBOM summary
+        if: always()
+        run: |
+          {
+            echo "## Container Hardening & SBOM Summary"
+            echo ""
+            echo "| Check | Details | Status |"
+            echo "| :- | :- | :- |"
+            echo "| Non-root UID | \`id -u\` equals \`10001\` | ${{ steps.uid-check.outcome }} |"
+            echo "| Hardened Smoke Test | \`--read-only --cap-drop ALL --security-opt no-new-privileges:true\` on \`/\`, \`/health\`, \`/health/live\`, \`/health/ready\`, \`X-Request-ID\` | ${{ steps.smoke-test.outcome }} |"
+            echo "| Trivy Vulnerability Scan | CRITICAL,HIGH (ignore-unfixed) | ${{ steps.trivy-scan.outcome }} |"
+            echo "| CycloneDX SBOM | \`sbom-cyclonedx.json\` (artifact \`sbom-cyclonedx\`, 30 days) | ${{ steps.upload-sbom.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   notify-failure:
     name: Notify Failure

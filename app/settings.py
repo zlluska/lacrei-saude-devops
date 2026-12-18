@@ -25,6 +25,7 @@ def _get_list_env(name: str, default: str = "") -> list[str]:
 
 
 DEBUG = _get_bool_env("DJANGO_DEBUG", default=False)
+APP_VERSION = os.environ.get("APP_VERSION", "dev")
 
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "")
 if not SECRET_KEY:
@@ -82,6 +83,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "app.middleware.RequestCorrelationAndSecurityMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
@@ -93,10 +95,25 @@ TEMPLATES = []
 
 WSGI_APPLICATION = "app.wsgi.application"
 
+
+def _resolve_sqlite_path(debug: bool) -> str:
+    """Resolve SQLite database path supporting read-only root filesystems."""
+    custom_path = os.environ.get("DJANGO_SQLITE_PATH", "").strip()
+    if custom_path:
+        return custom_path
+    if debug:
+        return str(BASE_DIR / "db.sqlite3")
+    if os.access("/dev/shm", os.W_OK):  # nosec B108
+        return "/dev/shm/lacrei.sqlite3"  # nosec B108
+    if os.access("/tmp", os.W_OK):  # nosec B108
+        return "/tmp/lacrei.sqlite3"  # nosec B108
+    return ":memory:"
+
+
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",
+        "NAME": _resolve_sqlite_path(DEBUG),
     }
 }
 
@@ -121,25 +138,25 @@ if not DEBUG:
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
     SECURE_SSL_REDIRECT = _get_bool_env("DJANGO_SECURE_SSL_REDIRECT", default=False)
-    SECURE_REDIRECT_EXEMPT = [r"^health/?$"]
+    SECURE_REDIRECT_EXEMPT = [r"^health(?:/(?:live|ready))?/?$"]
     if SECURE_SSL_REDIRECT:
         SECURE_HSTS_SECONDS = int(os.environ.get("DJANGO_SECURE_HSTS_SECONDS", "31536000"))
         SECURE_HSTS_INCLUDE_SUBDOMAINS = True
 
-# Observability: send application logs to stdout/stderr for container capture
+# Observability: send structured JSON logs to stdout/stderr for container capture
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
     "formatters": {
-        "standard": {
-            "format": "[%(asctime)s] %(levelname)s %(name)s: %(message)s",
+        "json": {
+            "()": "app.logging_utils.StructuredJsonFormatter",
         },
     },
     "handlers": {
         "console": {
             "class": "logging.StreamHandler",
-            "formatter": "standard",
+            "formatter": "json",
         },
     },
     "root": {
@@ -153,6 +170,11 @@ LOGGING = {
             "propagate": False,
         },
         "health": {
+            "handlers": ["console"],
+            "level": LOG_LEVEL,
+            "propagate": False,
+        },
+        "app.access": {
             "handlers": ["console"],
             "level": LOG_LEVEL,
             "propagate": False,

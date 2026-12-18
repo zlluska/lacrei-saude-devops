@@ -12,3 +12,11 @@ indent-style = "space"
 
 [tool.bandit]
 exclude_dirs = ["health/tests.py"]
+
+[tool.coverage.run]
+source = ["app", "health"]
+omit = ["app/wsgi.py", "health/tests.py"]
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true

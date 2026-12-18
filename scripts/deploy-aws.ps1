@@ -159,7 +159,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "Docker login to ECR failed."
 }
 
-& docker build -t $ImageUri $RepoRoot
+& docker build --build-arg "APP_VERSION=$Sha" -t $ImageUri $RepoRoot
 if ($LASTEXITCODE -ne 0) {
     throw "Docker image build failed."
 }
