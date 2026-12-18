@@ -115,7 +115,7 @@ jobs:
           docker rm -f api-smoke
 
       - name: Scan Docker image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.28.0
         with:
           image-ref: lacrei-saude-devops-api:${{ github.sha }}
           format: table
