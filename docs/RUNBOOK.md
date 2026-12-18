@@ -208,3 +208,23 @@ Para destruir todos os recursos provisionados na AWS sem deixar custos residuais
    aws ecr describe-repositories --region us-east-2 --profile lacrei-devops
    ```
 4. Não faça commit de arquivos `infra/terraform.tfstate*` ou diretórios `infra/.terraform/` no repositório Git.
+
+## 8. Evidencia Real de Drill de Rollback Executado na AWS (us-east-2)
+
+Em `2026-12-18`, foi executado um drill real completo de rollback e roll-forward no serviço ECS Fargate em produção (`us-east-2`), sem downtime durante as trocas de tarefas (`deployment_minimum_healthy_percent = 100`, `deployment_maximum_percent = 200`):
+
+- **Ambiente alvo:** Cluster `lacrei-saude-api-prod-cluster`, Serviço `lacrei-saude-api-prod-service`, Endpoint público `https://d1gsfjheyyzumf.cloudfront.net`
+- **Revisão N (atual v2):** `lacrei-saude-api-prod:3` (imagem imutável ECR `8176ecdd767e94747b85748e5e976af2cdf79285`, com `readonlyRootFilesystem = true`)
+- **Revisão N-1 (anterior saudável):** `lacrei-saude-api-prod:2` (imagem imutável ECR `c597dde5897fbc83d487afe063ed711026683942`)
+- **Observação operacional de Task Definition:** como `skip_destroy` não estava habilitado no recurso `aws_ecs_task_definition.app`, a revisão `2` encontrava-se em estado `INACTIVE` após a substituição pelo Terraform. Seguindo o mesmo padrão da Camada 2 (`.github/workflows/cd-aws.yml`), a especificação exata da revisão `2` foi re-registrada como revisão ativa `lacrei-saude-api-prod:4` apontando para a tag imutável `c597dde5897fbc83d487afe063ed711026683942` antes da execução do `aws ecs update-service`.
+
+### Linha do tempo e métricas observadas (UTC)
+
+| Etapa | Horário UTC | Ação executada | Evidência observada |
+| :- | :- | :- | :- |
+| Início do drill | `2026-12-18T19:54:57Z` | Registro de `lacrei-saude-api-prod:4` (imagem `c597dde5897fbc83d487afe063ed711026683942`) e `aws ecs update-service` para rollback | `GET /health` durante transição retornou `HTTP 200` (zero downtime) |
+| Rollback estável | `2026-12-18T19:57:40Z` | `aws ecs wait services-stable` concluído em `163s` | `GET /health` retornou `HTTP 200` com `{"status": "ok", "service": "lacrei-saude-devops-api", "checks": {"database": "ok"}}` |
+| Início do roll-forward | `2026-12-18T19:57:40Z` | `aws ecs update-service` restaurando `lacrei-saude-api-prod:3` (`8176ecdd767e94747b85748e5e976af2cdf79285`) | `GET /health` durante transição retornou `HTTP 200` (zero downtime) |
+| Fim do drill (estável) | `2026-12-18T20:00:36Z` | `aws ecs wait services-stable` concluído em `176s` (`rolloutState = COMPLETED`, `runningCount = 1`) | `GET /health` -> `HTTP 200` com `"version": "8176ecdd767e94747b85748e5e976af2cdf79285"`; `GET /health/ready` -> `HTTP 200` com `"probe": "readiness"` e `"db_latency_ms": 0.27` |
+
+- **Duração total do ciclo completo (rollback + validação + roll-forward):** `339.5` segundos (aproximadamente `5` minutos e `40` segundos), com disponibilidade contínua (`HTTP 200`) em todas as verificações externas via CloudFront.

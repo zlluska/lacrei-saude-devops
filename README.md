@@ -1,15 +1,19 @@
 # Desafio Técnico DevOps na Lacrei Saúde
 
-API em **Python 3.13 + Django 5** com endpoint de verificação de saúde (`/health`), containerizada com **Docker** (build multi-stage e usuário não-root), automatizada com pipelines de **CI/CD no GitHub Actions** e infraestrutura provisionada como código com **Terraform na AWS** (ECS Fargate, Application Load Balancer com HTTPS/TLS, ECR imutável, Secrets Manager, CloudWatch e SNS).
+[![CI Pipeline](https://github.com/zlluska/lacrei-saude-devops/actions/workflows/ci.yml/badge.svg)](https://github.com/zlluska/lacrei-saude-devops/actions/workflows/ci.yml)
+
+API em **Python 3.13 + Django 5** com probes operacionais (`/`, `/health`, `/health/live`, `/health/ready`), logs JSON estruturados compatíveis com LGPD e correlação via `X-Request-ID`, containerizada com **Docker** (build multi-stage, usuário não-root `10001` e `read_only` / `cap_drop: ALL`), automatizada com pipelines de **CI/CD no GitHub Actions** (`pip-audit`, cobertura mínima de `>=90%`, Trivy + SBOM CycloneDX e Dependabot) e infraestrutura provisionada como código com **Terraform na AWS** (ECS Fargate com `readonlyRootFilesystem`, Application Load Balancer, CloudFront com cabeçalhos de segurança, ECR imutável, Secrets Manager, CloudWatch Logs Insights, FinOps Budget e SNS).
+
+> Documentação operacional e decisões de arquitetura: consulte o [Runbook Operacional](docs/RUNBOOK.md) e os registros em [docs/adr/](docs/adr/).
 
 ## Visão Geral da Arquitetura
 
 A solução foi projetada para equilibrar simplicidade operacional, segurança por padrão, observabilidade ponta a ponta e controle de custos na AWS:
 
-- **Aplicação (`app/` e `health/`):** API Django 5 servida por **Gunicorn**, com endpoint `GET /health` (e `GET /health/`) validando conectividade com o banco de dados, cabeçalhos de segurança HTTP, CORS restritivo por variável de ambiente e logs direcionados a `stdout`/`stderr`.
-- **Containerização (`Dockerfile` e `docker-compose.yml`):** imagem `python:3.13-slim` construída em dois estágios (`builder` e `runtime`), executando sem privilégios de `root` (`appuser`, UID `10001`), sem ferramentas de desenvolvimento na imagem final e com `HEALTHCHECK` nativo em Python.
-- **CI/CD (`.github/workflows/`):** pipeline de integração contínua (`ci.yml`) com lint, formatação, análise estática de segurança (SAST), testes unitários, validação Terraform, build Docker, smoke test e varredura Trivy; além de pipeline de entrega contínua e rollback (`cd-aws.yml`) autenticado via **AWS OIDC**.
-- **Infraestrutura AWS (`infra/`):** provisionamento completo com Terraform suportando dois modos de TLS: **HTTPS turn-key via CloudFront (`https://*.cloudfront.net/health`)** sem necessidade de domínio próprio quando `acm_certificate_arn` fica vazio (protegendo o ALB com o cabeçalho `X-Origin-Verify`), ou **HTTPS direto no ALB (TLS 1.3 via ACM)** quando `acm_certificate_arn` é informado; além de ECS Fargate com Deployment Circuit Breaker e Auto Scaling, ECR com `force_delete = true` e tags imutáveis, Secrets Manager com geração inicial automática de `DJANGO_SECRET_KEY`, IAM com menor privilégio, CloudWatch Logs, Dashboard, Alarmes e tópicos SNS.
+- **Aplicação (`app/` e `health/`):** API Django 5 servida por **Gunicorn** (`--worker-tmp-dir /dev/shm`), expondo `GET /`, `GET /health` (e `/health/`), `GET /health/live` (liveness) e `GET /health/ready` (readiness com `db_latency_ms`), correlação por `X-Request-ID`, cabeçalhos defensivos (`Cache-Control: no-store`, `Content-Security-Policy`, `Permissions-Policy`), CORS restritivo por variável de ambiente e logs JSON de linha única em `stdout`/`stderr` com IP mascarado (`client_ip_masked`) para conformidade com a LGPD.
+- **Containerização (`Dockerfile` e `docker-compose.yml`):** imagem `python:3.13-slim` construída em dois estágios (`builder` e `runtime`), executando sem privilégios de `root` (`appuser`, UID `10001`), sem ferramentas de desenvolvimento na imagem final, com suporte a rootfs somente leitura (`read_only: true`, `cap_drop: ALL`, `no-new-privileges:true`) e `HEALTHCHECK` nativo em Python.
+- **CI/CD e Governança (`.github/`):** pipeline de integração contínua (`ci.yml`) com `ruff`, `bandit`, `pip-audit`, testes Django com gate de cobertura `>=90%`, validação Terraform, build Docker, smoke test com container `--read-only --cap-drop ALL`, varredura Trivy e geração/upload do artefato `sbom-cyclonedx` (`sbom-cyclonedx.json`); pipeline de entrega contínua e rollback (`cd-aws.yml`) via **AWS OIDC**; e atualizações automáticas via [Dependabot](.github/dependabot.yml).
+- **Infraestrutura AWS (`infra/`):** provisionamento completo com Terraform suportando **HTTPS turn-key via CloudFront (`https://*.cloudfront.net`)** com `aws_cloudfront_response_headers_policy` (HSTS, `nosniff`, `DENY`, `Referrer-Policy`, `X-XSS-Protection`) e proteção `X-Origin-Verify` no ALB (ou **HTTPS direto no ALB TLS 1.3 via ACM** quando `acm_certificate_arn` é informado); ECS Fargate com `readonlyRootFilesystem = true`, Deployment Circuit Breaker e Auto Scaling; ECR com `force_delete = true` e tags imutáveis; Secrets Manager; IAM com menor privilégio; CloudWatch Logs, consultas salvas no Logs Insights, Dashboard, 3 Alarmes, SNS e guarda-chuva FinOps (`aws_budgets_budget`).
 
 ### Arquitetura da Infraestrutura AWS
 
@@ -40,8 +44,8 @@ flowchart LR
 flowchart TD
     Push["Push ou Pull Request (main)"] --> J1["ci.yml: lint-test-security"]
     Push --> J2["ci.yml: terraform-validate"]
-    J1 -->|"Ruff + Bandit + Django Tests OK"| J3["ci.yml: docker-build-and-scan"]
-    J3 -->|"Buildx + UID 10001 + Smoke /health + Trivy"| OK["CI Concluído"]
+    J1 -->|"Ruff + Bandit + pip-audit + Coverage >=90%"| J3["ci.yml: docker-build-and-scan"]
+    J3 -->|"UID 10001 + Read-Only Smoke + Trivy + SBOM"| OK["CI Concluído"]
     J1 -->|"Falha"| J4["ci.yml: notify-failure (Slack)"]
     J2 -->|"Falha"| J4
     J3 -->|"Falha"| J4
@@ -61,26 +65,35 @@ flowchart TD
 ```text
 .
 ├── .github/
+│   ├── dependabot.yml                  # Atualizações semanais de pip, Docker, Terraform e GitHub Actions
 │   └── workflows/
-│       ├── ci.yml                      # Pipeline de CI (Ruff, Bandit, testes Django, Terraform, Docker e Trivy)
+│       ├── ci.yml                      # Pipeline de CI (Ruff, Bandit, pip-audit, coverage >=90%, Terraform, Docker, Trivy e SBOM)
 │       └── cd-aws.yml                  # Pipeline manual de CD e rollback no AWS ECS Fargate via OIDC
 ├── app/
 │   ├── __init__.py
-│   ├── settings.py                     # Configurações via env vars, CORS, headers TLS/HSTS e logging
-│   ├── urls.py                         # Rotas /health e /health/
+│   ├── logging_utils.py                # Formatador JSON de linha única e mascaramento LGPD de IP (client_ip_masked)
+│   ├── middleware.py                   # Correlação X-Request-ID, cabeçalhos defensivos e access log JSON
+│   ├── settings.py                     # Configurações via env vars, SQLite em /dev/shm (read-only), CORS, TLS/HSTS e logging
+│   ├── urls.py                         # Rotas /, /health, /health/, /health/live e /health/ready
 │   └── wsgi.py                         # Ponto de entrada WSGI para o Gunicorn
+├── docs/
+│   ├── RUNBOOK.md                      # Runbook operacional (probes, Logs Insights, alarmes, rollback, rotação e teardown)
+│   └── adr/
+│       ├── 0001-cloudfront-origin-verify-https.md
+│       ├── 0002-immutable-readonly-nonroot-containers.md
+│       └── 0003-four-layer-rollback-and-oidc.md
 ├── health/
 │   ├── __init__.py
-│   ├── views.py                        # Endpoint GET /health com validação de banco de dados
-│   └── tests.py                        # 7 testes unitários (health, 405, 503, headers, CORS e secret key)
+│   ├── views.py                        # Endpoints GET /, /health, /health/live e /health/ready (db_latency_ms)
+│   └── tests.py                        # 18 testes unitários (probes, headers, X-Request-ID, mascaramento LGPD, CORS e secret key)
 ├── infra/
 │   ├── .terraform.lock.hcl             # Lockfile dos provedores AWS e Random
 │   ├── alb.tf                          # ALB, Target Group, listeners condicionais (ACM ou CloudFront X-Origin-Verify)
-│   ├── cloudfront.tf                   # Distribuição CloudFront HTTPS padrão + segredo X-Origin-Verify
+│   ├── cloudfront.tf                   # CloudFront HTTPS + Response Headers Policy de segurança + segredo X-Origin-Verify
 │   ├── ecr.tf                          # Repositório ECR imutável (force_delete = true), scan on push e lifecycle policy
-│   ├── ecs.tf                          # Cluster ECS (Container Insights), Task Definition, Service e Auto Scaling
+│   ├── ecs.tf                          # Cluster ECS (Container Insights), Task Definition (readonlyRootFilesystem), Service e Auto Scaling
 │   ├── iam.tf                          # Roles de menor privilégio (ECS Execution/Task e GitHub OIDC)
-│   ├── monitoring.tf                   # CloudWatch Log Group, Dashboard, 3 Metric Alarms e SNS
+│   ├── monitoring.tf                   # CloudWatch Log Group, Dashboard, 3 Metric Alarms, 2 Logs Insights queries, SNS e AWS Budget
 │   ├── network.tf                      # VPC, 2 subnets públicas, IGW, Route Table e Security Groups
 │   ├── outputs.tf                      # Outputs úteis (public_https_url, health_endpoint_url, ECR, ALB, ECS, OIDC)
 │   ├── secrets.tf                      # AWS Secrets Manager + geração inicial aleatória de DJANGO_SECRET_KEY
@@ -88,17 +101,19 @@ flowchart TD
 │   ├── variables.tf                    # Declaração das variáveis da infraestrutura
 │   └── versions.tf                     # Versão do Terraform (>= 1.6.0), providers AWS (~> 5.0) e Random (~> 3.6)
 ├── scripts/
+│   ├── check.ps1                       # Gate local completo no Windows via Docker (qualidade, coverage >=90%, Terraform, smoke e Trivy)
 │   ├── deploy-aws.ps1                  # Deploy turn-key na AWS via Docker (sem instalar Terraform/AWS CLI no host)
 │   └── destroy-aws.ps1                 # Destruição completa da infraestrutura AWS via Docker
 ├── .dockerignore                       # Exclusão de arquivos de infra, CI, git e dev do contexto Docker
 ├── .env.example                        # Modelo de variáveis de ambiente locais
 ├── .gitignore                          # Bloqueio de .env, caches Python, db.sqlite3 e arquivos .tfstate/.tfvars
-├── Dockerfile                          # Build multi-stage python:3.13-slim com usuário não-root (UID 10001)
-├── docker-compose.yml                  # Execução local simplificada em um comando
+├── Dockerfile                          # Build multi-stage python:3.13-slim com usuário não-root (UID 10001) e /dev/shm
+├── docker-compose.yml                  # Execução local endurecida (read_only, tmpfs /tmp, cap_drop ALL, no-new-privileges)
+├── Makefile                            # Alvos padronizados (all, lint, security, test, tf-validate, docker-smoke)
 ├── manage.py                           # CLI padrão do Django
-├── pyproject.toml                      # Configuração do Ruff e exclusão de testes no Bandit
+├── pyproject.toml                      # Configuração do Ruff, Bandit e gate de cobertura (fail_under = 90)
 ├── requirements.txt                    # Dependências de runtime (Django, django-cors-headers, Gunicorn)
-├── requirements-dev.txt                # Dependências de desenvolvimento (herda requirements.txt + Ruff e Bandit)
+├── requirements-dev.txt                # Dependências de desenvolvimento (Ruff, Bandit, pip-audit e coverage)
 └── README.md                           # Documentação técnica completa do projeto
 ```
 
@@ -139,27 +154,44 @@ $env:DJANGO_SECURE_SSL_REDIRECT="False"
 $env:LOG_LEVEL="INFO"
 ```
 
-4. Execute o lint, a formatação, a análise estática de segurança, os testes e suba o servidor:
+4. Execute o lint, a formatação, a análise estática de segurança, a auditoria de dependências, os testes com cobertura (`>=90%`) e suba o servidor:
 
 ```bash
 ruff check .
 ruff format --check .
 bandit -r app health -ll
+pip-audit -r requirements.txt
 python manage.py check
-python manage.py test --verbosity=2
+coverage run manage.py test --verbosity=2
+coverage report --fail-under=90
 python manage.py runserver 0.0.0.0:8000
 ```
 
-5. Valide o endpoint `/health`:
+Alternativamente, execute toda a suíte de verificação local em containers padronizados (lint, segurança, cobertura `>=90%`, validação Terraform, smoke test endurecido e Trivy):
 
-```bash
-curl http://127.0.0.1:8000/health
+```powershell
+# Windows (PowerShell + Docker):
+.\scripts\check.ps1
 ```
 
-Resposta esperada (HTTP `200`):
+```bash
+# Linux/macOS (Makefile + Docker):
+make all
+```
+
+5. Valide os endpoints de descoberta e saúde (`/`, `/health`, `/health/live`, `/health/ready`):
+
+```bash
+curl http://127.0.0.1:8000/
+curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8000/health/live
+curl http://127.0.0.1:8000/health/ready
+```
+
+Resposta esperada em `/health` (HTTP `200`, com cabeçalho `X-Request-ID` e campo `version`):
 
 ```json
-{"status": "ok", "service": "lacrei-saude-devops-api", "checks": {"database": "ok"}}
+{"status": "ok", "service": "lacrei-saude-devops-api", "version": "dev", "checks": {"database": "ok"}}
 ```
 
 ### 2. Rodando com Docker
@@ -227,10 +259,12 @@ docker compose down
 
 Acionado automaticamente em `push` e `pull_request` para a branch `main`, com permissão mínima (`permissions: contents: read`), composto por 4 jobs:
 
-1. **`lint-test-security`:** instala Python 3.13 (com cache para `requirements*.txt`) e `requirements-dev.txt`, executa `ruff check .`, `ruff format --check .`, `bandit -r app health -ll`, `python manage.py check` e `python manage.py test --verbosity=2` (utilizando `secrets.DJANGO_SECRET_KEY` ou fallback efêmero exclusivo para testes em CI).
-2. **`terraform-validate`:** valida todos os arquivos em `infra/` com `hashicorp/setup-terraform@v3`, executando `terraform fmt -check`, `terraform init -backend=false` e `terraform validate`.
-3. **`docker-build-and-scan`:** depende de `lint-test-security`. Constrói a imagem com Docker Buildx e cache do GitHub Actions (`type=gha`), confirma `id -u` igual a `10001`, sobe o container para um smoke test real em `http://127.0.0.1:8000/health` (validando retorno JSON `status == "ok"`), exibe `docker logs` e executa scan de vulnerabilidades com `aquasecurity/trivy-action@v0.36.0` (`severity: CRITICAL,HIGH`, `ignore-unfixed: true`, `exit-code: "0"` para relatório não bloqueante).
+1. **`lint-test-security`:** instala Python 3.13 (com cache para `requirements*.txt`) e `requirements-dev.txt`, executa `ruff check .`, `ruff format --check .`, `bandit -r app health -ll`, `pip-audit -r requirements.txt`, `python manage.py check` e `coverage run manage.py test --verbosity=2 && coverage report --fail-under=90` (utilizando `secrets.DJANGO_SECRET_KEY` ou fallback efêmero exclusivo para testes em CI), gerando tabela resumo no `GITHUB_STEP_SUMMARY`.
+2. **`terraform-validate`:** valida todos os arquivos em `infra/` com `hashicorp/setup-terraform@v3`, executando `terraform fmt -check`, `terraform init -backend=false` e `terraform validate`, registrando o resumo no `GITHUB_STEP_SUMMARY`.
+3. **`docker-build-and-scan`:** depende de `lint-test-security`. Constrói a imagem com Docker Buildx, `APP_VERSION=${{ github.sha }}` e cache do GitHub Actions (`type=gha`), confirma `id -u` igual a `10001`, sobe o container endurecido (`--read-only --cap-drop ALL --security-opt no-new-privileges:true`) para smoke test real em `/`, `/health`, `/health/live` e `/health/ready` (validando `version`, `probe`, `db_latency_ms` e eco do cabeçalho `X-Request-ID`), exibe `docker logs` JSON, executa scan de vulnerabilidades com `aquasecurity/trivy-action@v0.36.0` (`severity: CRITICAL,HIGH`, `ignore-unfixed: true`, `exit-code: "0"`), gera SBOM em formato CycloneDX (`sbom-cyclonedx.json`) e publica o artefato `sbom-cyclonedx` com retenção de `30` dias.
 4. **`notify-failure`:** executa apenas em caso de falha (`if: failure()`) em qualquer um dos três jobs anteriores. Envia notificação para `secrets.SLACK_WEBHOOK_URL` ou imprime aviso orientando como habilitar o secret no repositório.
+
+Complementarmente, o arquivo [`.github/dependabot.yml`](.github/dependabot.yml) mantém verificações semanais automáticas para dependências `pip`, imagem base `docker`, provedores `terraform` (`/infra`) e `github-actions`.
 
 ### Pipeline de Entrega Contínua e Rollback (`.github/workflows/cd-aws.yml`)
 
@@ -247,10 +281,10 @@ Acionado manualmente via `workflow_dispatch` (evitando custos acidentais em AWS 
 
 - **Rede (`infra/network.tf`):** VPC dedicada (`10.0.0.0/16`) com DNS habilitado, 2 sub-redes públicas em AZs diferentes, Internet Gateway, tabela de rotas e dois Security Groups (`alb-sg` aceitando 80/443 da internet e `ecs-tasks-sg` aceitando TCP `8000` apenas do `alb-sg`).
 - **Load Balancing, CloudFront e TLS (`infra/alb.tf` e `infra/cloudfront.tf`):**
-  - **Modo padrão Free Tier sem domínio (`acm_certificate_arn = ""`):** cria uma distribuição **Amazon CloudFront** com certificado TLS gerenciado (`*.cloudfront.net`) redirecionando HTTP para HTTPS, repassando requisições sem cache (`min_ttl = 0`, `default_ttl = 0`, `max_ttl = 0`) ao ALB com o cabeçalho secreto `X-Origin-Verify` (gerado via `random_password`). O listener HTTP `80` do ALB aceita e encaminha para o Target Group **exclusivamente** requisições que possuam esse cabeçalho válido, retornando HTTP `403` para acessos diretos ao DNS do ALB.
+  - **Modo padrão Free Tier sem domínio (`acm_certificate_arn = ""`):** cria uma distribuição **Amazon CloudFront** com certificado TLS gerenciado (`*.cloudfront.net`) redirecionando HTTP para HTTPS, repassando requisições sem cache (`min_ttl = 0`, `default_ttl = 0`, `max_ttl = 0`) ao ALB com o cabeçalho secreto `X-Origin-Verify` (gerado via `random_password`) e anexando a política `aws_cloudfront_response_headers_policy.security_headers` (HSTS `max-age=31536000; includeSubDomains`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` e `X-XSS-Protection`). O listener HTTP `80` do ALB aceita e encaminha para o Target Group **exclusivamente** requisições que possuam esse cabeçalho válido, retornando HTTP `403` para acessos diretos ao DNS do ALB.
   - **Modo com domínio próprio (`acm_certificate_arn` preenchido):** mantém os listeners HTTP `80` (redirect `301` para `443`) e HTTPS `443` direto no ALB com `ELBSecurityPolicy-TLS13-1-2-2021-06` e certificado ACM.
 - **Registry e Segredos (`infra/ecr.tf` e `infra/secrets.tf`):** repositório ECR `lacrei-saude-api-prod` com `image_tag_mutability = "IMMUTABLE"`, `force_delete = true` (permitindo `terraform destroy` limpo mesmo com imagens publicadas), `scan_on_push = true`, criptografia AES256 e retenção das 10 imagens mais recentes; além de segredo no AWS Secrets Manager populado na criação inicial com `random_password` (`length = 50`) e `lifecycle { ignore_changes = [secret_string] }`, evitando `ResourceInitializationError` no primeiro boot do ECS e permitindo rotação fora do Terraform.
-- **Computação e Auto Scaling (`infra/ecs.tf`):** cluster ECS com Container Insights ativo, Task Definition Fargate (`256` CPU / `512` MiB), injeção de `DJANGO_SECRET_KEY` via Secrets Manager, serviço ECS com `deployment_circuit_breaker` e Auto Scaling por CPU (mínimo `1`, máximo `3`, alvo de `75%`).
+- **Computação e Auto Scaling (`infra/ecs.tf`):** cluster ECS com Container Insights ativo, Task Definition Fargate (`256` CPU / `512` MiB) com `readonlyRootFilesystem = true`, injeção de `APP_VERSION` e `DJANGO_SECRET_KEY` via Secrets Manager, serviço ECS com `deployment_circuit_breaker` e Auto Scaling por CPU (mínimo `1`, máximo `3`, alvo de `75%`).
 - **IAM e OIDC (`infra/iam.tf`):** `ecs_task_execution` restrita ao pull no ECR, escrita no CloudWatch Log Group e leitura exata do ARN do segredo; `ecs_task` mínima; e provedor/role OIDC do GitHub Actions restrita ao repositório informado em `var.github_repository`.
 
 ### Passo a Passo para Provisionar (Turn-Key no Windows com Docker)
@@ -295,21 +329,24 @@ aws secretsmanager put-secret-value \
 
 ## Ambiente Publicado na AWS (us-east-2)
 
-O ambiente de produção foi provisionado e validado na região `us-east-2` com TLS via Amazon CloudFront e proteção de origem no Application Load Balancer:
+O ambiente de produção foi provisionado e validado na região `us-east-2` com TLS via Amazon CloudFront, política de cabeçalhos de segurança na borda, container endurecido (`readonlyRootFilesystem = true`) e proteção de origem no Application Load Balancer:
 
-- **Endpoint público HTTPS (`/health`):** [https://d1gsfjheyyzumf.cloudfront.net/health](https://d1gsfjheyyzumf.cloudfront.net/health)
-- **URL base HTTPS (CloudFront):** [https://d1gsfjheyyzumf.cloudfront.net](https://d1gsfjheyyzumf.cloudfront.net) (distribuição `E2E8726WP9VTQ4`, status `Deployed`)
-- **Resposta validada (`GET /health` via HTTPS):** `HTTP 200` com payload `{"status": "ok", "service": "lacrei-saude-devops-api", "checks": {"database": "ok"}}`
+- **URL base HTTPS (CloudFront):** [https://d1gsfjheyyzumf.cloudfront.net](https://d1gsfjheyyzumf.cloudfront.net) (distribuição `E2E8726WP9VTQ4`, status `Deployed`, `ResponseHeadersPolicyId = 69255d60-efed-4415-b697-4e2b51e2a1c5`)
+- **Endpoint `GET /`:** `HTTP 200` com metadados operacionais e `version: "8176ecdd767e94747b85748e5e976af2cdf79285"`
+- **Endpoint público HTTPS (`GET /health`):** [https://d1gsfjheyyzumf.cloudfront.net/health](https://d1gsfjheyyzumf.cloudfront.net/health) retornando `HTTP 200` com `{"status": "ok", "service": "lacrei-saude-devops-api", "version": "8176ecdd767e94747b85748e5e976af2cdf79285", "checks": {"database": "ok"}}` e cabeçalhos `X-Request-ID`, `Strict-Transport-Security: max-age=31536000; includeSubDomains`, `Cache-Control: no-store`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` e `Permissions-Policy`
+- **Probes dedicados (`GET /health/live` e `GET /health/ready`):** `/health/live` retornando `HTTP 200` (`"probe": "liveness"`) e `/health/ready` retornando `HTTP 200` (`"probe": "readiness"`, `"db_latency_ms": 0.27`)
 - **Proteção do ALB (`X-Origin-Verify`):** requisições HTTP diretas ao DNS do ALB (`http://lacrei-saude-api-prod-alb-312763758.us-east-2.elb.amazonaws.com/health`) sem o cabeçalho secreto retornam `HTTP 403 Forbidden`
-- **ECS Fargate e Target Group:** cluster `lacrei-saude-api-prod-cluster`, serviço `lacrei-saude-api-prod-service` (`desiredCount = 1`, `runningCount = 1`, `rolloutState = COMPLETED`) e Target Group com estado `healthy`
+- **ECS Fargate e Target Group:** cluster `lacrei-saude-api-prod-cluster`, serviço `lacrei-saude-api-prod-service`, revisão `lacrei-saude-api-prod:3` (`desiredCount = 1`, `runningCount = 1`, `rolloutState = COMPLETED`) e Target Group com estado `healthy`
 - **IAM OIDC para GitHub Actions:** provedor OIDC e role `lacrei-saude-api-prod-github-actions-role` provisionados com `create_github_oidc = true`
-- **Observabilidade em tempo real:** logs ativos no CloudWatch Logs (`/ecs/lacrei-saude-api-prod`) confirmando inicialização do Gunicorn, health checks `200` do `ELB-HealthChecker/2.0` e chamadas `200` via `Amazon CloudFront`
+- **Observabilidade em tempo real:** logs JSON de linha única ativos no CloudWatch Logs (`/ecs/lacrei-saude-api-prod`) contendo `request_id`, `version`, `duration_ms` e `client_ip_masked` mascarado conforme LGPD
+- **Drill real de rollback e roll-forward executado em `us-east-2`:** ciclo completo entre `lacrei-saude-api-prod:3` (`8176ecdd767e94747b85748e5e976af2cdf79285`), rollback para `lacrei-saude-api-prod:4` (especificação da revisão `2` com imagem `c597dde5897fbc83d487afe063ed711026683942`) e roll-forward de volta para `lacrei-saude-api-prod:3`, executado entre `2026-12-18T19:54:57Z` e `2026-12-18T20:00:36Z` (`339.5s` totais) com `HTTP 200` contínuo e zero downtime (detalhes completos em [docs/RUNBOOK.md](docs/RUNBOOK.md))
 
-## Monitoramento e Alertas (Diferenciais)
+## Monitoramento, Alertas e FinOps (Diferenciais)
 
-Toda a observabilidade em nuvem está definida em `infra/monitoring.tf` e `infra/ecs.tf`:
+Toda a observabilidade e governança de custos em nuvem estão definidas em `infra/monitoring.tf` e `infra/ecs.tf`:
 
-- **CloudWatch Logs:** grupo `/ecs/lacrei-saude-api-prod` com retenção configurada para `14` dias (`retention_in_days = 14`), recebendo os fluxos `stdout` e `stderr` do Gunicorn e Django.
+- **CloudWatch Logs:** grupo `/ecs/lacrei-saude-api-prod` com retenção configurada para `14` dias (`retention_in_days = 14`), recebendo os fluxos JSON `stdout` e `stderr` do Gunicorn e Django.
+- **Consultas salvas no CloudWatch Logs Insights:** duas queries provisionadas em `infra/monitoring.tf`: `lacrei-saude-api-prod/api-recent-json-logs` (inspeção de logs por `request_id`, `path`, `status_code`, `duration_ms` e `client_ip_masked`) e `lacrei-saude-api-prod/api-latency-and-5xx-stats` (agregação de volume, latência média, `p95` e contagem de erros 5xx por rota).
 - **ECS Container Insights:** habilitado no cluster (`containerInsights = "enabled"`) para visibilidade granular de CPU, memória e rede das tasks.
 - **CloudWatch Dashboard:** painel `lacrei-saude-api-prod-dashboard` com 4 gráficos (Utilização de CPU e Memória do ECS, RequestCount e códigos HTTP 2XX/4XX/5XX do ALB, Tempo de Resposta dos Targets e Contagem de Targets Saudáveis/Não Saudáveis).
 - **3 Metric Alarms integrados ao AWS SNS (`lacrei-saude-api-prod-alerts`):**
@@ -317,6 +354,7 @@ Toda a observabilidade em nuvem está definida em `infra/monitoring.tf` e `infra
   2. **Alvos Não Saudáveis (`alb-unhealthy-hosts`):** dispara quando `UnHealthyHostCount >= 1` no Target Group (máximo em `60s`, por `2` períodos).
   3. **CPU Alta no ECS (`ecs-high-cpu`):** dispara quando `CPUUtilization > 80%` no serviço ECS (média em `60s`, por `2` períodos).
   - Quando `var.alert_email` é preenchido, o Terraform cria automaticamente a assinatura de e-mail no tópico SNS.
+- **Guarda-chuva FinOps (`aws_budgets_budget.monthly_cost_guardrail`):** quando `var.alert_email` é informado, cria orçamento mensal de `USD 5` com alertas aos `80%` de custo realizado e `100%` de custo previsto.
 - **Alertas no Slack pelo GitHub Actions:** notificação imediata em caso de falha do CI (`notify-failure` em `ci.yml`) e resumo de status após execuções do workflow `cd-aws.yml`.
 
 ## Proposta de Rollback
@@ -342,18 +380,20 @@ aws ecs update-service \
 - [x] **Higiene de repositório (`.gitignore` e `.env.example`):** bloqueio de `.env`, `.env.*`, `db.sqlite3`, `.terraform/`, `*.tfstate` e `*.tfvars`; mantidos apenas templates de exemplo sem segredos.
 - [x] **Gerenciamento de segredos:** ausência de chaves hardcoded; `DJANGO_SECRET_KEY` obrigatória via variável de ambiente quando `DEBUG=False`, uso de GitHub Secrets no CI/CD e AWS Secrets Manager em produção.
 - [x] **CORS restritivo testado:** `CORS_ALLOW_ALL_ORIGINS = False`, `CORS_ALLOW_CREDENTIALS = False` e `CORS_ALLOWED_ORIGINS` controlada por variável de ambiente, validada por teste unitário comparando origem permitida e não permitida.
-- [x] **HTTPS/TLS e cabeçalhos de segurança:** suporte a HTTPS turn-key via CloudFront (`*.cloudfront.net`) com proteção `X-Origin-Verify` no ALB ou terminação TLS 1.3 direta no ALB com certificado ACM (`ELBSecurityPolicy-TLS13-1-2-2021-06`), `SECURE_PROXY_SSL_HEADER`, `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE`, `SECURE_CONTENT_TYPE_NOSNIFF = True`, `X_FRAME_OPTIONS = "DENY"`, `SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"`, HSTS condicional e `SECURE_REDIRECT_EXEMPT = [r"^health/?$"]`.
-- [x] **Container endurecido:** build multi-stage em `python:3.13-slim`, usuário não-root `appuser` (UID `10001`), `.dockerignore` enxuto e ausência de ferramentas de desenvolvimento ou scripts shell na imagem final.
+- [x] **HTTPS/TLS e cabeçalhos de segurança:** suporte a HTTPS turn-key via CloudFront (`*.cloudfront.net`) com `aws_cloudfront_response_headers_policy` e proteção `X-Origin-Verify` no ALB (ou terminação TLS 1.3 direta no ALB com certificado ACM `ELBSecurityPolicy-TLS13-1-2-2021-06`), `SECURE_PROXY_SSL_HEADER`, `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE`, `SECURE_CONTENT_TYPE_NOSNIFF = True`, `X_FRAME_OPTIONS = "DENY"`, `SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"`, `Cache-Control: no-store`, `Content-Security-Policy`, `Permissions-Policy`, HSTS e `SECURE_REDIRECT_EXEMPT = [r"^health(?:/live|/ready)?/?$"]`.
+- [x] **Container endurecido:** build multi-stage em `python:3.13-slim`, usuário não-root `appuser` (UID `10001`), `readonlyRootFilesystem = true` no ECS Fargate, `read_only: true` + `cap_drop: ALL` + `no-new-privileges:true` no Compose e no smoke test de CI, `.dockerignore` enxuto e ausência de ferramentas de desenvolvimento na imagem final.
 - [x] **Menor privilégio em IAM e OIDC:** pipeline de CI com `permissions: contents: read`; pipeline de CD sem credenciais IAM estáticas via OIDC (`repo:<owner/repo>:*`); role de execução do ECS restrita ao repositório ECR, Log Group e ARN exato do segredo.
-- [x] **Análise estática e scan de vulnerabilidades:** **Bandit** (`bandit -r app health -ll`) no código Python e **Trivy** (`CRITICAL,HIGH`) na imagem Docker gerada pelo CI.
+- [x] **Análise estática, SCA, cobertura e SBOM:** **Ruff**, **Bandit** (`bandit -r app health -ll`), **pip-audit** (`pip-audit -r requirements.txt`), gate de cobertura de testes `>=90%`, **Trivy** (`CRITICAL,HIGH`) e geração de artefato **CycloneDX SBOM** (`sbom-cyclonedx`) no CI, além de **Dependabot**.
 
 ## Observabilidade
 
-- **Logs estruturados em `stdout`/`stderr`:** `PYTHONUNBUFFERED=1` no container e configuração `LOGGING` em `app/settings.py` com `StreamHandler` para `django` e `health`, somados às flags `--access-logfile -` e `--error-logfile -` do Gunicorn, sem registro de segredos ou dados sensíveis.
-- **Endpoint `/health` com checagem real de dependência:** as views `GET /health` e `GET /health/` executam `connection.ensure_connection()` para validar conectividade com o banco de dados:
-  - Sucesso: HTTP `200` com `{"status": "ok", "service": "lacrei-saude-devops-api", "checks": {"database": "ok"}}`.
-  - Falha de banco: HTTP `503` com `{"status": "error", "service": "lacrei-saude-devops-api", "checks": {"database": "unavailable"}}` e registro de erro via `logger.exception`.
-- **Visibilidade nos pipelines:** execução dos testes com `--verbosity=2`, impressão do `docker logs` durante o smoke test, tabela do Trivy e checagens de formatação/validação do Terraform registradas no GitHub Actions.
+- **Logs JSON estruturados e conformidade LGPD (`app/logging_utils.py` e `app/middleware.py`):** `PYTHONUNBUFFERED=1` no container, emissão de logs em JSON de linha única (`timestamp`, `level`, `logger`, `service`, `version`, `request_id`, `message`, `method`, `path`, `status_code`, `duration_ms` e `client_ip_masked`), mascaramento de IPs IPv4/IPv6 e correlação ponta a ponta via cabeçalho `X-Request-ID`.
+- **Probes de saúde e descoberta (`health/views.py`):**
+  - `GET /`: metadados do serviço, `version` ativa e lista de probes.
+  - `GET /health` (e `/health/`): verifica conectividade com o banco via `connection.ensure_connection()`, retornando HTTP `200` (`checks.database = "ok"`) ou HTTP `503` (`checks.database = "unavailable"`).
+  - `GET /health/live`: probe de liveness (`"probe": "liveness"`) sem consulta ao banco.
+  - `GET /health/ready`: probe de readiness (`"probe": "readiness"`) com medição de latência (`db_latency_ms`).
+- **Visibilidade nos pipelines e runbook:** execução de cobertura `>=90%`, impressão dos logs JSON durante o smoke test `--read-only`, tabela do Trivy, artefato SBOM CycloneDX no GitHub Actions, consultas salvas no CloudWatch Logs Insights e procedimentos completos em [docs/RUNBOOK.md](docs/RUNBOOK.md).
 
 ## Erros Encontrados, Decisões Técnicas e Melhorias Futuras
 
