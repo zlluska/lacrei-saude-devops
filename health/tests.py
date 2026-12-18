@@ -1,9 +1,10 @@
 """Automated tests for the health check endpoint and security settings."""
 
 import importlib.util
+import json
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.db import OperationalError
 from django.test import Client, TestCase, override_settings
@@ -107,3 +108,36 @@ class HealthCheckTests(TestCase):
         ):
             with self.assertRaises(ValueError):
                 spec.loader.exec_module(module)
+
+    def test_ecs_metadata_ip_added_to_allowed_hosts(self) -> None:
+        """ECS task IP from metadata v4 should be appended to ALLOWED_HOSTS."""
+        settings_path = Path(__file__).resolve().parent.parent / "app" / "settings.py"
+        spec = importlib.util.spec_from_file_location("test_ecs_metadata_settings", settings_path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+
+        mock_response = MagicMock()
+        mock_response.status = 200
+        mock_response.read.return_value = json.dumps(
+            {"Networks": [{"IPv4Addresses": ["10.0.1.52"]}]}
+        ).encode("utf-8")
+
+        mock_conn = MagicMock()
+        mock_conn.getresponse.return_value = mock_response
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "DJANGO_DEBUG": "False",
+                    "DJANGO_SECRET_KEY": "test-secret-key",
+                    "ECS_CONTAINER_METADATA_URI_V4": "http://169.254.170.2/v4/container-1",
+                },
+                clear=False,
+            ),
+            patch("http.client.HTTPConnection", return_value=mock_conn),
+        ):
+            spec.loader.exec_module(module)
+
+        self.assertIn("10.0.1.52", module.ALLOWED_HOSTS)

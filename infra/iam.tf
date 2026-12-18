@@ -74,6 +74,8 @@ resource "aws_iam_role" "ecs_task" {
 
 # GitHub Actions OIDC identity provider and deployment role (no static AWS keys).
 resource "aws_iam_openid_connect_provider" "github" {
+  count = var.create_github_oidc ? 1 : 0
+
   url             = "https://token.actions.githubusercontent.com"
   client_id_list  = ["sts.amazonaws.com"]
   thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1", "1c58a3a8518e8759bf075b76b750d4f2df264fcd"]
@@ -84,13 +86,15 @@ resource "aws_iam_openid_connect_provider" "github" {
 }
 
 data "aws_iam_policy_document" "github_actions_assume_role" {
+  count = var.create_github_oidc ? 1 : 0
+
   statement {
     effect  = "Allow"
     actions = ["sts:AssumeRoleWithWebIdentity"]
 
     principals {
       type        = "Federated"
-      identifiers = [aws_iam_openid_connect_provider.github.arn]
+      identifiers = [aws_iam_openid_connect_provider.github[0].arn]
     }
 
     condition {
@@ -108,8 +112,10 @@ data "aws_iam_policy_document" "github_actions_assume_role" {
 }
 
 resource "aws_iam_role" "github_actions" {
+  count = var.create_github_oidc ? 1 : 0
+
   name               = "${local.name_prefix}-github-actions-role"
-  assume_role_policy = data.aws_iam_policy_document.github_actions_assume_role.json
+  assume_role_policy = data.aws_iam_policy_document.github_actions_assume_role[0].json
 
   tags = {
     Name = "${local.name_prefix}-github-actions-role"
@@ -117,6 +123,7 @@ resource "aws_iam_role" "github_actions" {
 }
 
 data "aws_iam_policy_document" "github_actions_deploy" {
+  count = var.create_github_oidc ? 1 : 0
   statement {
     sid       = "ECRAuth"
     effect    = "Allow"
@@ -177,7 +184,9 @@ data "aws_iam_policy_document" "github_actions_deploy" {
 }
 
 resource "aws_iam_role_policy" "github_actions_deploy" {
+  count = var.create_github_oidc ? 1 : 0
+
   name   = "${local.name_prefix}-github-actions-deploy"
-  role   = aws_iam_role.github_actions.id
-  policy = data.aws_iam_policy_document.github_actions_deploy.json
+  role   = aws_iam_role.github_actions[0].id
+  policy = data.aws_iam_policy_document.github_actions_deploy[0].json
 }

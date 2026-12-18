@@ -13,7 +13,7 @@ variable "environment" {
 variable "aws_region" {
   description = "AWS region where resources will be provisioned."
   type        = string
-  default     = "sa-east-1"
+  default     = "us-east-2"
 }
 
 variable "vpc_cidr" {
@@ -74,4 +74,10 @@ variable "github_repository" {
   description = "GitHub repository in owner/name format allowed to assume the CI/CD OIDC role."
   type        = string
   default     = "zlluska/lacrei-saude-devops"
+}
+
+variable "create_github_oidc" {
+  description = "Whether to create the GitHub Actions OIDC provider and deploy role."
+  type        = bool
+  default     = true
 }

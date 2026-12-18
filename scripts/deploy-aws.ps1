@@ -1,26 +1,59 @@
 [CmdletBinding()]
 param(
-    [string]$AwsRegion = $(if ($env:AWS_REGION) { $env:AWS_REGION } else { "sa-east-1" })
+    [string]$AwsRegion = $(if ($env:AWS_REGION) { $env:AWS_REGION } else { "us-east-2" }),
+    [string]$AwsProfile = $(if ($env:AWS_PROFILE) { $env:AWS_PROFILE } else { "lacrei-devops" }),
+    [bool]$CreateGithubOidc = $true
 )
 
 $ErrorActionPreference = "Stop"
+
+$env:Path = "$env:LOCALAPPDATA\Programs\Amazon\AWSCLIV2;$HOME\.local\bin;C:\Program Files\Amazon\AWSCLIV2;" + $env:Path
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $InfraDir = Join-Path $RepoRoot "infra"
 $AwsDir = Join-Path $HOME ".aws"
 
-function Get-AwsDockerArgs {
-    param([string]$Region)
+function Get-FreshAwsDockerArgs {
+    param(
+        [string]$Region,
+        [string]$Profile
+    )
 
     $argsList = @()
-    if (Test-Path $AwsDir) {
-        $argsList += @("-v", "${AwsDir}:/root/.aws:ro")
-    }
+    $hasStaticEnv = (-not [string]::IsNullOrWhiteSpace($env:AWS_ACCESS_KEY_ID)) -and (-not [string]::IsNullOrWhiteSpace($env:AWS_SECRET_ACCESS_KEY))
+    $awsCmd = Get-Command aws -ErrorAction SilentlyContinue
 
-    foreach ($varName in @("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE")) {
-        $val = [Environment]::GetEnvironmentVariable($varName)
-        if (-not [string]::IsNullOrWhiteSpace($val)) {
-            $argsList += @("-e", "$varName=$val")
+    if ($hasStaticEnv) {
+        foreach ($varName in @("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")) {
+            $val = [Environment]::GetEnvironmentVariable($varName)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+                $argsList += @("-e", "$varName=$val")
+            }
+        }
+    } elseif ($null -ne $awsCmd) {
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $credJson = (& aws configure export-credentials --profile $Profile --format process 2>$null) -join "`n"
+        $credExit = $LASTEXITCODE
+        $ErrorActionPreference = $prevErr
+        if ($credExit -ne 0 -or [string]::IsNullOrWhiteSpace($credJson)) {
+            throw "Failed to export AWS credentials for profile '$Profile'. Run 'aws login --profile $Profile' and try again."
+        }
+        $creds = $credJson | ConvertFrom-Json
+        if ([string]::IsNullOrWhiteSpace($creds.AccessKeyId) -or [string]::IsNullOrWhiteSpace($creds.SecretAccessKey)) {
+            throw "Exported AWS credentials for profile '$Profile' are incomplete."
+        }
+        $argsList += @("-e", "AWS_ACCESS_KEY_ID=$($creds.AccessKeyId)")
+        $argsList += @("-e", "AWS_SECRET_ACCESS_KEY=$($creds.SecretAccessKey)")
+        if (-not [string]::IsNullOrWhiteSpace($creds.SessionToken)) {
+            $argsList += @("-e", "AWS_SESSION_TOKEN=$($creds.SessionToken)")
+        }
+    } else {
+        if (Test-Path $AwsDir) {
+            $argsList += @("-v", "${AwsDir}:/root/.aws:ro")
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Profile)) {
+            $argsList += @("-e", "AWS_PROFILE=$Profile")
         }
     }
 
@@ -43,40 +76,50 @@ function Invoke-TerraformDocker {
 }
 
 Write-Host "Checking Docker availability..." -ForegroundColor Cyan
+$prevErr = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 & docker info *> $null
-if ($LASTEXITCODE -ne 0) {
+$dockerExit = $LASTEXITCODE
+$ErrorActionPreference = $prevErr
+if ($dockerExit -ne 0) {
     throw "Docker is not running or not installed. Start Docker Desktop and try again."
 }
 
 $HasAwsDir = Test-Path $AwsDir
 $HasEnvCreds = (-not [string]::IsNullOrWhiteSpace($env:AWS_ACCESS_KEY_ID)) -and (-not [string]::IsNullOrWhiteSpace($env:AWS_SECRET_ACCESS_KEY))
+$HasLocalAwsCli = $null -ne (Get-Command aws -ErrorAction SilentlyContinue)
+$AwsProfileArgs = if (-not $HasEnvCreds -and -not [string]::IsNullOrWhiteSpace($AwsProfile)) { @("--profile", $AwsProfile) } else { @() }
+
 if (-not $HasAwsDir -and -not $HasEnvCreds) {
     Write-Host ""
     Write-Host "AWS credentials were not found locally." -ForegroundColor Red
     Write-Host "Configure local credentials using one of the options below (never paste keys in chat):" -ForegroundColor Yellow
-    Write-Host "  Option A (recommended): create $HOME\.aws\credentials with:"
-    Write-Host "    [default]"
-    Write-Host "    aws_access_key_id = YOUR_ACCESS_KEY_ID"
-    Write-Host "    aws_secret_access_key = YOUR_SECRET_ACCESS_KEY"
-    Write-Host "    And $HOME\.aws\config with:"
-    Write-Host "    [default]"
-    Write-Host "    region = $AwsRegion"
-    Write-Host "  Option B: export environment variables in this PowerShell session:"
+    Write-Host "  Option A (recommended): run 'aws login --profile $AwsProfile'"
+    Write-Host "  Option B: configure $HOME\.aws\credentials and $HOME\.aws\config"
+    Write-Host "  Option C: export environment variables in this PowerShell session:"
     Write-Host '    $env:AWS_ACCESS_KEY_ID = "YOUR_ACCESS_KEY_ID"'
     Write-Host '    $env:AWS_SECRET_ACCESS_KEY = "YOUR_SECRET_ACCESS_KEY"'
     Write-Host "    `$env:AWS_REGION = `"$AwsRegion`""
     exit 1
 }
 
-$AwsDockerArgs = Get-AwsDockerArgs -Region $AwsRegion
-
-Write-Host "1/4 Verifying AWS credentials via amazon/aws-cli..." -ForegroundColor Cyan
-$stsArgs = @("run", "--rm") + $AwsDockerArgs + @("amazon/aws-cli", "sts", "get-caller-identity", "--output", "json")
-& docker @stsArgs
-if ($LASTEXITCODE -ne 0) {
-    Write-Host ""
-    Write-Host "AWS credential verification failed. Check $HOME\.aws\credentials or AWS_* environment variables." -ForegroundColor Red
-    exit 1
+Write-Host "1/4 Verifying AWS credentials..." -ForegroundColor Cyan
+if ($HasLocalAwsCli) {
+    & aws sts get-caller-identity --region $AwsRegion @AwsProfileArgs --output json
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host ""
+        Write-Host "AWS credential verification failed. Run 'aws login --profile $AwsProfile' or check AWS_* environment variables." -ForegroundColor Red
+        exit 1
+    }
+} else {
+    $AwsDockerArgs = Get-FreshAwsDockerArgs -Region $AwsRegion -Profile $AwsProfile
+    $stsArgs = @("run", "--rm") + $AwsDockerArgs + @("amazon/aws-cli", "sts", "get-caller-identity", "--output", "json")
+    & docker @stsArgs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host ""
+        Write-Host "AWS credential verification failed. Check $HOME\.aws\credentials or AWS_* environment variables." -ForegroundColor Red
+        exit 1
+    }
 }
 
 $Sha = (& git -C $RepoRoot rev-parse HEAD).Trim()
@@ -86,6 +129,7 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($Sha)) {
 Write-Host "Using immutable image tag (git SHA): $Sha" -ForegroundColor Gray
 
 Write-Host "2/4 Initializing Terraform and provisioning ECR repository..." -ForegroundColor Cyan
+$AwsDockerArgs = Get-FreshAwsDockerArgs -Region $AwsRegion -Profile $AwsProfile
 Invoke-TerraformDocker -TerraformArgs @("init", "-input=false") -AwsDockerArgs $AwsDockerArgs
 Invoke-TerraformDocker -TerraformArgs @("apply", "-auto-approve", "-input=false", "-target=aws_ecr_repository.app", "-var=image_tag=$Sha", "-var=aws_region=$AwsRegion") -AwsDockerArgs $AwsDockerArgs
 
@@ -100,8 +144,12 @@ $EcrRepoName = ($EcrRepoUrl -split "/")[1]
 $ImageUri = "${EcrRepoUrl}:${Sha}"
 
 Write-Host "3/4 Logging into ECR, building multi-stage Docker image, and pushing $ImageUri..." -ForegroundColor Cyan
-$ecrPassCmd = @("run", "--rm") + $AwsDockerArgs + @("amazon/aws-cli", "ecr", "get-login-password", "--region", $AwsRegion)
-$EcrPassword = (& docker @ecrPassCmd).Trim()
+if ($HasLocalAwsCli) {
+    $EcrPassword = (& aws ecr get-login-password --region $AwsRegion @AwsProfileArgs).Trim()
+} else {
+    $ecrPassCmd = @("run", "--rm") + $AwsDockerArgs + @("amazon/aws-cli", "ecr", "get-login-password", "--region", $AwsRegion)
+    $EcrPassword = (& docker @ecrPassCmd).Trim()
+}
 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($EcrPassword)) {
     throw "Failed to obtain ECR login password."
 }
@@ -116,9 +164,17 @@ if ($LASTEXITCODE -ne 0) {
     throw "Docker image build failed."
 }
 
-$checkTagCmd = @("run", "--rm") + $AwsDockerArgs + @("amazon/aws-cli", "ecr", "describe-images", "--repository-name", $EcrRepoName, "--image-ids", "imageTag=$Sha", "--region", $AwsRegion)
-& docker @checkTagCmd *> $null
-if ($LASTEXITCODE -eq 0) {
+$prevErr = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+if ($HasLocalAwsCli) {
+    & aws ecr describe-images --repository-name $EcrRepoName --image-ids "imageTag=$Sha" --region $AwsRegion @AwsProfileArgs *> $null
+} else {
+    $checkTagCmd = @("run", "--rm") + $AwsDockerArgs + @("amazon/aws-cli", "ecr", "describe-images", "--repository-name", $EcrRepoName, "--image-ids", "imageTag=$Sha", "--region", $AwsRegion)
+    & docker @checkTagCmd *> $null
+}
+$imageCheckExit = $LASTEXITCODE
+$ErrorActionPreference = $prevErr
+if ($imageCheckExit -eq 0) {
     Write-Host "Immutable tag $Sha already exists in ECR; skipping push." -ForegroundColor Yellow
 } else {
     & docker push $ImageUri
@@ -128,7 +184,9 @@ if ($LASTEXITCODE -eq 0) {
 }
 
 Write-Host "4/4 Provisioning full AWS stack via Terraform (ALB, ECS Fargate, Secrets Manager, CloudFront)..." -ForegroundColor Cyan
-Invoke-TerraformDocker -TerraformArgs @("apply", "-auto-approve", "-input=false", "-var=image_tag=$Sha", "-var=aws_region=$AwsRegion") -AwsDockerArgs $AwsDockerArgs
+$AwsDockerArgs = Get-FreshAwsDockerArgs -Region $AwsRegion -Profile $AwsProfile
+$CreateOidcVar = $CreateGithubOidc.ToString().ToLower()
+Invoke-TerraformDocker -TerraformArgs @("apply", "-auto-approve", "-input=false", "-var=image_tag=$Sha", "-var=aws_region=$AwsRegion", "-var=create_github_oidc=$CreateOidcVar") -AwsDockerArgs $AwsDockerArgs
 
 $publicUrlCmd = @("run", "--rm", "-v", "${InfraDir}:/workspace", "-w", "/workspace") + $AwsDockerArgs + @("hashicorp/terraform:1.10", "output", "-raw", "public_https_url")
 $PublicHttpsUrl = (& docker @publicUrlCmd).Trim()

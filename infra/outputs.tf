@@ -50,5 +50,5 @@ output "sns_topic_arn" {
 
 output "github_actions_role_arn" {
   description = "ARN of the IAM role assumed by GitHub Actions via OIDC."
-  value       = aws_iam_role.github_actions.arn
+  value       = var.create_github_oidc ? aws_iam_role.github_actions[0].arn : ""
 }

@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 env:
-  AWS_REGION: ${{ vars.AWS_REGION || 'sa-east-1' }}
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-2' }}
   ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'lacrei-saude-api-prod' }}
   ECS_CLUSTER: ${{ vars.ECS_CLUSTER || 'lacrei-saude-api-prod-cluster' }}
   ECS_SERVICE: ${{ vars.ECS_SERVICE || 'lacrei-saude-api-prod-service' }}

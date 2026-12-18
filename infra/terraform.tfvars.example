@@ -1,6 +1,6 @@
 project_name         = "lacrei-saude-api"
 environment          = "prod"
-aws_region           = "sa-east-1"
+aws_region           = "us-east-2"
 vpc_cidr             = "10.0.0.0/16"
 container_port       = 8000
 container_cpu        = 256

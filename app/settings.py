@@ -1,7 +1,11 @@
 """Django settings for the Lacrei Saude DevOps challenge API."""
 
+import http.client
+import json
 import os
+import socket
 from pathlib import Path
+from urllib.parse import urlsplit
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -29,7 +33,45 @@ if not SECRET_KEY:
     else:
         raise ValueError("DJANGO_SECRET_KEY environment variable must be set when DEBUG is False.")
 
+
+def _get_ecs_task_ips() -> list[str]:
+    """Discover the container's private VPC IP on ECS Fargate for ALB health checks."""
+    ips: list[str] = []
+    metadata_uri = os.environ.get("ECS_CONTAINER_METADATA_URI_V4", "").strip()
+    if metadata_uri:
+        parsed = urlsplit(metadata_uri)
+        if parsed.scheme == "http" and parsed.netloc:
+            conn: http.client.HTTPConnection | None = None
+            try:
+                conn = http.client.HTTPConnection(parsed.netloc, timeout=1)
+                conn.request("GET", parsed.path or "/")
+                resp = conn.getresponse()
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    for net in payload.get("Networks", []):
+                        for addr in net.get("IPv4Addresses", []):
+                            if addr and addr not in ips:
+                                ips.append(addr)
+            except (OSError, ValueError, http.client.HTTPException):
+                ips = list(ips)
+            finally:
+                if conn is not None:
+                    conn.close()
+
+    try:
+        host_ip = socket.gethostbyname(socket.gethostname())
+        if host_ip and not host_ip.startswith("127.") and host_ip not in ips:
+            ips.append(host_ip)
+    except OSError:
+        return ips
+
+    return ips
+
+
 ALLOWED_HOSTS = _get_list_env("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
+for _ecs_ip in _get_ecs_task_ips():
+    if _ecs_ip not in ALLOWED_HOSTS:
+        ALLOWED_HOSTS.append(_ecs_ip)
 
 INSTALLED_APPS = [
     "django.contrib.contenttypes",

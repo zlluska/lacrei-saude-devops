@@ -10,6 +10,7 @@ scripts
 requirements-dev.txt
 pyproject.toml
 README.md
+AGENTS.md
 __pycache__
 *.pyc
 *.pyo

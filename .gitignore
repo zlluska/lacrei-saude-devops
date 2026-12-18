@@ -23,6 +23,7 @@ media/
 .idea/
 .DS_Store
 Thumbs.db
+AGENTS.md
 
 # Terraform
 .terraform/
