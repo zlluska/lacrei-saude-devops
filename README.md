@@ -255,13 +255,13 @@ Acionado manualmente via `workflow_dispatch` (evitando custos acidentais em AWS 
 
 ### Passo a Passo para Provisionar (Turn-Key no Windows com Docker)
 
-Não é necessário instalar Terraform nem AWS CLI na máquina local. Os scripts em `scripts/` executam `hashicorp/terraform:1.10` e `amazon/aws-cli` diretamente em containers Docker, aceitando credenciais locais via `$HOME\.aws` (montado em modo leitura) ou variáveis `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` e `AWS_REGION`.
+Os scripts em `scripts/` executam `hashicorp/terraform:1.10` e `amazon/aws-cli` em containers Docker (aproveitando também a AWS CLI v2 local quando instalada), aceitando sessões temporárias do `aws login` (perfil padrão `lacrei-devops`, exportado em memória via `aws configure export-credentials`), `$HOME\.aws` ou variáveis `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` e `AWS_REGION` (padrão `us-east-2`).
 
-1. **Configure suas credenciais AWS localmente** (em `$HOME\.aws\credentials` ou variáveis de ambiente da sessão PowerShell) e garanta que o Docker Desktop esteja em execução.
+1. **Autentique suas credenciais AWS localmente** (por exemplo `aws login --profile lacrei-devops`, `$HOME\.aws\credentials` ou variáveis de ambiente da sessão PowerShell) e garanta que o Docker Desktop esteja em execução.
 2. **Execute o deploy completo com um comando:**
 
 ```powershell
-.\scripts\deploy-aws.ps1
+.\scripts\deploy-aws.ps1 -AwsRegion "us-east-2" -AwsProfile "lacrei-devops"
 ```
 
 O script executa automaticamente:
@@ -276,7 +276,7 @@ O script executa automaticamente:
 aws secretsmanager put-secret-value \
   --secret-id lacrei-saude-api-prod/django-secret-key \
   --secret-string "sua-chave-secreta-forte-e-aleatoria" \
-  --region sa-east-1
+  --region us-east-2
 ```
 
 4. **Configure os segredos no GitHub Actions:**
@@ -290,8 +290,20 @@ aws secretsmanager put-secret-value \
 - **Destruição obrigatória após testes ou avaliação:** execute o script abaixo assim que terminar de validar o ambiente em nuvem (o segredo no Secrets Manager usa `recovery_window_in_days = 0` e o ECR usa `force_delete = true` para garantir remoção de 100% dos recursos):
 
 ```powershell
-.\scripts\destroy-aws.ps1
+.\scripts\destroy-aws.ps1 -AwsRegion "us-east-2" -AwsProfile "lacrei-devops"
 ```
+
+## Ambiente Publicado na AWS (us-east-2)
+
+O ambiente de produção foi provisionado e validado na região `us-east-2` com TLS via Amazon CloudFront e proteção de origem no Application Load Balancer:
+
+- **Endpoint público HTTPS (`/health`):** [https://d1gsfjheyyzumf.cloudfront.net/health](https://d1gsfjheyyzumf.cloudfront.net/health)
+- **URL base HTTPS (CloudFront):** [https://d1gsfjheyyzumf.cloudfront.net](https://d1gsfjheyyzumf.cloudfront.net) (distribuição `E2E8726WP9VTQ4`, status `Deployed`)
+- **Resposta validada (`GET /health` via HTTPS):** `HTTP 200` com payload `{"status": "ok", "service": "lacrei-saude-devops-api", "checks": {"database": "ok"}}`
+- **Proteção do ALB (`X-Origin-Verify`):** requisições HTTP diretas ao DNS do ALB (`http://lacrei-saude-api-prod-alb-312763758.us-east-2.elb.amazonaws.com/health`) sem o cabeçalho secreto retornam `HTTP 403 Forbidden`
+- **ECS Fargate e Target Group:** cluster `lacrei-saude-api-prod-cluster`, serviço `lacrei-saude-api-prod-service` (`desiredCount = 1`, `runningCount = 1`, `rolloutState = COMPLETED`) e Target Group com estado `healthy`
+- **IAM OIDC para GitHub Actions:** provedor OIDC e role `lacrei-saude-api-prod-github-actions-role` provisionados com `create_github_oidc = true`
+- **Observabilidade em tempo real:** logs ativos no CloudWatch Logs (`/ecs/lacrei-saude-api-prod`) confirmando inicialização do Gunicorn, health checks `200` do `ELB-HealthChecker/2.0` e chamadas `200` via `Amazon CloudFront`
 
 ## Monitoramento e Alertas (Diferenciais)
 
@@ -352,6 +364,7 @@ aws ecs update-service \
 - **Separação de `requirements.txt` e `requirements-dev.txt`:** inicialmente ferramentas de qualidade poderiam acabar na imagem final; a divisão permitiu que o estágio `builder` do Docker instale apenas runtime (`Django`, `django-cors-headers`, `gunicorn`), mantendo `ruff` e `bandit` restritos ao ambiente local e ao CI.
 - **Uso de `ruff --no-cache` em containers sem escrita de cache:** ao validar lint e formatação dentro de containers montados com restrições de permissão ou sem diretório gravável de cache, o uso de `--no-cache` evitou falhas ao gravar `.ruff_cache`.
 - **Tags imutáveis no ECR (`IMMUTABLE`):** impede reutilização silenciosa de tags como `latest` em produção, exigindo uso da tag única `${{ github.sha }}` no `cd-aws.yml` e garantindo rastreabilidade entre commit, imagem e revisão do ECS.
+- **Descoberta do IP privado da task ECS Fargate para o health check do ALB (`DisallowedHost`):** durante o primeiro deploy em `us-east-2`, o `ELB-HealthChecker/2.0` consultou `/health` usando o IP privado dinâmico da ENI da task no modo `awsvpc` como cabeçalho `Host`, resultando em `HTTP 400`. A função `_get_ecs_task_ips()` adicionada em `app/settings.py` lê `ECS_CONTAINER_METADATA_URI_V4` (com fallback por hostname local) e adiciona o IP da task em `ALLOWED_HOSTS`, garantindo `TargetHealth = healthy` sem recorrer a `ALLOWED_HOSTS = ["*"]`.
 
 ### Decisões Técnicas
 
