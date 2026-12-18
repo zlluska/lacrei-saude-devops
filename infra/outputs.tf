@@ -1,0 +1,39 @@
+output "ecr_repository_url" {
+  description = "URL of the Amazon ECR repository for Docker images."
+  value       = aws_ecr_repository.app.repository_url
+}
+
+output "alb_dns_name" {
+  description = "DNS name of the Application Load Balancer."
+  value       = aws_lb.main.dns_name
+}
+
+output "alb_https_url" {
+  description = "HTTPS endpoint URL of the Application Load Balancer."
+  value       = "https://${aws_lb.main.dns_name}"
+}
+
+output "ecs_cluster_name" {
+  description = "Name of the Amazon ECS cluster."
+  value       = aws_ecs_cluster.main.name
+}
+
+output "ecs_service_name" {
+  description = "Name of the Amazon ECS Fargate service."
+  value       = aws_ecs_service.app.name
+}
+
+output "cloudwatch_log_group_name" {
+  description = "Name of the CloudWatch Log Group collecting ECS container logs."
+  value       = aws_cloudwatch_log_group.ecs.name
+}
+
+output "sns_topic_arn" {
+  description = "ARN of the SNS topic used for CloudWatch monitoring alerts."
+  value       = aws_sns_topic.alerts.arn
+}
+
+output "github_actions_role_arn" {
+  description = "ARN of the IAM role assumed by GitHub Actions via OIDC."
+  value       = aws_iam_role.github_actions.arn
+}

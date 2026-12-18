@@ -1,9 +1,14 @@
 .git
 .github
 .gitignore
-.env
-.env.*
-!.env.example
+.dockerignore
+Dockerfile
+docker-compose.yml
+infra
+.env*
+requirements-dev.txt
+pyproject.toml
+README.md
 __pycache__
 *.pyc
 *.pyo
@@ -13,4 +18,3 @@ venv
 .pytest_cache
 .ruff_cache
 db.sqlite3
-README.md

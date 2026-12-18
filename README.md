@@ -1,40 +1,105 @@
 # Desafio Técnico DevOps na Lacrei Saúde
 
-API simples em **Python 3.13 + Django 5** com endpoint `/health`, containerizada com **Docker** e automatizada com pipeline de **CI/CD no GitHub Actions**, seguindo boas práticas de segurança, observabilidade, deploy e rollback.
+API em **Python 3.13 + Django 5** com endpoint de verificação de saúde (`/health`), containerizada com **Docker** (build multi-stage e usuário não-root), automatizada com pipelines de **CI/CD no GitHub Actions** e infraestrutura provisionada como código com **Terraform na AWS** (ECS Fargate, Application Load Balancer com HTTPS/TLS, ECR imutável, Secrets Manager, CloudWatch e SNS).
 
 ## Visão Geral da Arquitetura
 
-- **Aplicação:** API Django 5 com endpoint `GET /health` (retorna HTTP `200` com JSON de status) e cabeçalhos de segurança configurados.
-- **Containerização:** `Dockerfile` enxuto baseado em `python:3.13-slim`, rodando com usuário não-root (`appuser`), servidor WSGI `gunicorn`, `HEALTHCHECK` nativo e `.dockerignore` configurado.
-- **CI/CD:** Workflow no GitHub Actions (`.github/workflows/ci.yml`) com lint (`ruff`), testes automatizados (`manage.py test`), build da imagem Docker e smoke test do container.
+A solução foi projetada para equilibrar simplicidade operacional, segurança por padrão, observabilidade ponta a ponta e controle de custos na AWS:
 
-## Estrutura do Projeto
+- **Aplicação (`app/` e `health/`):** API Django 5 servida por **Gunicorn**, com endpoint `GET /health` (e `GET /health/`) validando conectividade com o banco de dados, cabeçalhos de segurança HTTP, CORS restritivo por variável de ambiente e logs direcionados a `stdout`/`stderr`.
+- **Containerização (`Dockerfile` e `docker-compose.yml`):** imagem `python:3.13-slim` construída em dois estágios (`builder` e `runtime`), executando sem privilégios de `root` (`appuser`, UID `10001`), sem ferramentas de desenvolvimento na imagem final e com `HEALTHCHECK` nativo em Python.
+- **CI/CD (`.github/workflows/`):** pipeline de integração contínua (`ci.yml`) com lint, formatação, análise estática de segurança (SAST), testes unitários, validação Terraform, build Docker, smoke test e varredura Trivy; além de pipeline de entrega contínua e rollback (`cd-aws.yml`) autenticado via **AWS OIDC**.
+- **Infraestrutura AWS (`infra/`):** provisionamento completo com Terraform usando ALB com redirecionamento HTTP para HTTPS (TLS 1.3 via ACM), ECS Fargate com Deployment Circuit Breaker e Auto Scaling, ECR com tags imutáveis, Secrets Manager, IAM com menor privilégio, CloudWatch Logs, Dashboard, Alarmes e tópicos SNS.
+
+### Arquitetura da Infraestrutura AWS
+
+> **Nota de desenho de rede e custo:** Para evitar o custo fixo de um NAT Gateway em ambiente de laboratório ou Free Tier, as tasks do ECS Fargate operam em duas sub-redes públicas em Zonas de Disponibilidade distintas, porém protegidas por Security Group restritivo (`ecs-tasks-sg`) que aceita tráfego de entrada **exclusivamente** na porta `8000` proveniente do Security Group do ALB (`alb-sg`). Em um cenário corporativo com orçamento dedicado, as tasks podem ser movidas para sub-redes privadas com NAT Gateway ou VPC Endpoints sem alterar a aplicação.
+
+```mermaid
+flowchart LR
+    User["Cliente / Usuário"] -->|"HTTP 80 (redirect 301)"| ALB["Application Load Balancer"]
+    User -->|"HTTPS 443 (TLS 1.3 / ACM)"| ALB
+    ALB -->|"HTTP 8000 (Health Check /health)"| TG["ALB Target Group"]
+    TG -->|"TCP 8000 (apenas ALB SG)"| ECS["ECS Fargate Service (non-root UID 10001)"]
+    ECS -->|"Pull de imagem imutável"| ECR["Amazon ECR (scan on push / AES256)"]
+    ECS -->|"Injeção DJANGO_SECRET_KEY"| SM["AWS Secrets Manager"]
+    ECS -->|"Driver awslogs (14 dias)"| CWLogs["CloudWatch Logs"]
+    CWLogs --> CWAlarms["CloudWatch Dashboard e 3 Alarmes"]
+    ECS --> CWAlarms
+    ALB --> CWAlarms
+    CWAlarms -->|"Notificação"| SNS["AWS SNS (Alertas por E-mail)"]
+    GHA["GitHub Actions (cd-aws.yml)"] -->|"OIDC (sem chaves estáticas)"| IAM["IAM Deploy Role"]
+    IAM -->|"Push SHA e Update Service"| ECR
+    IAM -->|"Nova Task Definition"| ECS
+```
+
+### Fluxo do Pipeline de CI/CD
+
+```mermaid
+flowchart TD
+    Push["Push ou Pull Request (main)"] --> J1["ci.yml: lint-test-security"]
+    Push --> J2["ci.yml: terraform-validate"]
+    J1 -->|"Ruff + Bandit + Django Tests OK"| J3["ci.yml: docker-build-and-scan"]
+    J3 -->|"Buildx + UID 10001 + Smoke /health + Trivy"| OK["CI Concluído"]
+    J1 -->|"Falha"| J4["ci.yml: notify-failure (Slack)"]
+    J2 -->|"Falha"| J4
+    J3 -->|"Falha"| J4
+
+    Manual["Disparo Manual (workflow_dispatch)"] --> CD["cd-aws.yml: deploy-or-rollback"]
+    CD -->|"Auth OIDC"| Choice{"Ação selecionada?"}
+    Choice -->|"deploy"| BuildPush["Build e Push ECR (tag github.sha)"]
+    Choice -->|"rollback"| CheckTag["Valida tag existente no ECR"]
+    BuildPush --> UpdateECS["Renderiza Task Definition e Atualiza ECS"]
+    CheckTag --> UpdateECS
+    UpdateECS --> WaitStable["aws ecs wait services-stable"]
+    WaitStable --> SlackCD["Notifica Slack (sucesso ou falha)"]
+```
+
+## Estrutura Completa do Repositório
 
 ```text
 .
 ├── .github/
 │   └── workflows/
-│       └── ci.yml          # Pipeline CI/CD (Ruff, testes e build Docker)
+│       ├── ci.yml                      # Pipeline de CI (Ruff, Bandit, testes Django, Terraform, Docker e Trivy)
+│       └── cd-aws.yml                  # Pipeline manual de CD e rollback no AWS ECS Fargate via OIDC
 ├── app/
-│   ├── settings.py         # Configurações via variáveis de ambiente, CORS e logs
-│   ├── urls.py             # Rotas da aplicação (/health)
-│   └── wsgi.py             # Ponto de entrada WSGI para o Gunicorn
+│   ├── __init__.py
+│   ├── settings.py                     # Configurações via env vars, CORS, headers TLS/HSTS e logging
+│   ├── urls.py                         # Rotas /health e /health/
+│   └── wsgi.py                         # Ponto de entrada WSGI para o Gunicorn
 ├── health/
-│   ├── views.py            # View do endpoint /health
-│   └── tests.py            # Testes automatizados da API e headers
-├── manage.py
-├── pyproject.toml          # Configuração do Ruff
-├── requirements.txt        # Dependências Python
-├── .env.example            # Modelo de variáveis de ambiente (sem segredos reais)
-├── .gitignore              # Proteção contra versionamento de .env e artefatos
-├── .dockerignore           # Redução do contexto de build Docker
-├── Dockerfile              # Imagem enxuta e segura com usuário não-root
-└── README.md
+│   ├── __init__.py
+│   ├── views.py                        # Endpoint GET /health com validação de banco de dados
+│   └── tests.py                        # 7 testes unitários (health, 405, 503, headers, CORS e secret key)
+├── infra/
+│   ├── .terraform.lock.hcl             # Lockfile do provedor AWS (v5.100.0)
+│   ├── alb.tf                          # Application Load Balancer, Target Group e Listeners 80/443
+│   ├── ecr.tf                          # Repositório ECR imutável, scan on push e lifecycle policy
+│   ├── ecs.tf                          # Cluster ECS (Container Insights), Task Definition, Service e Auto Scaling
+│   ├── iam.tf                          # Roles de menor privilégio (ECS Execution/Task e GitHub OIDC)
+│   ├── monitoring.tf                   # CloudWatch Log Group, Dashboard, 3 Metric Alarms e SNS
+│   ├── network.tf                      # VPC, 2 subnets públicas, IGW, Route Table e Security Groups
+│   ├── outputs.tf                      # Outputs úteis (ECR URL, ALB DNS, Cluster, Service, SNS e Role OIDC)
+│   ├── secrets.tf                      # AWS Secrets Manager para DJANGO_SECRET_KEY
+│   ├── terraform.tfvars.example        # Modelo de variáveis Terraform sem valores reais
+│   ├── variables.tf                    # Declaração das variáveis da infraestrutura
+│   └── versions.tf                     # Versão do Terraform (>= 1.6.0), provider AWS (~> 5.0) e exemplo S3 backend
+├── .dockerignore                       # Exclusão de arquivos de infra, CI, git e dev do contexto Docker
+├── .env.example                        # Modelo de variáveis de ambiente locais
+├── .gitignore                          # Bloqueio de .env, caches Python, db.sqlite3 e arquivos .tfstate/.tfvars
+├── Dockerfile                          # Build multi-stage python:3.13-slim com usuário não-root (UID 10001)
+├── docker-compose.yml                  # Execução local simplificada em um comando
+├── manage.py                           # CLI padrão do Django
+├── pyproject.toml                      # Configuração do Ruff e exclusão de testes no Bandit
+├── requirements.txt                    # Dependências de runtime (Django, django-cors-headers, Gunicorn)
+├── requirements-dev.txt                # Dependências de desenvolvimento (herda requirements.txt + Ruff e Bandit)
+└── README.md                           # Documentação técnica completa do projeto
 ```
 
 ## Como Rodar a Aplicação
 
-### 1. Rodando localmente (Python 3.13)
+### 1. Rodando localmente (Python 3.13 e `venv`)
 
 1. Crie e ative um ambiente virtual:
 
@@ -46,13 +111,13 @@ source .venv/bin/activate
 .venv\Scripts\Activate.ps1
 ```
 
-2. Instale as dependências:
+2. Instale as dependências de desenvolvimento (que incluem as de produção via `-r requirements.txt`, além de `ruff` e `bandit`):
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
-3. Crie o arquivo `.env` a partir do `.env.example` (não versione o `.env`) e defina as variáveis no shell:
+3. Crie o arquivo `.env` a partir do `.env.example` (nunca versione o `.env`) e exporte as variáveis no terminal:
 
 ```bash
 cp .env.example .env
@@ -64,30 +129,39 @@ No PowerShell:
 $env:DJANGO_SECRET_KEY="chave-local-apenas-para-desenvolvimento"
 $env:DJANGO_DEBUG="True"
 $env:DJANGO_ALLOWED_HOSTS="localhost,127.0.0.1"
+$env:CORS_ALLOWED_ORIGINS="http://localhost:3000"
+$env:DJANGO_SECURE_SSL_REDIRECT="False"
+$env:LOG_LEVEL="INFO"
 ```
 
-4. Execute o lint, os testes e o servidor:
+4. Execute o lint, a formatação, a análise estática de segurança, os testes e suba o servidor:
 
 ```bash
 ruff check .
 ruff format --check .
-python manage.py test
+bandit -r app health -ll
+python manage.py check
+python manage.py test --verbosity=2
 python manage.py runserver 0.0.0.0:8000
 ```
 
-5. Teste o endpoint:
+5. Valide o endpoint `/health`:
 
 ```bash
 curl http://127.0.0.1:8000/health
 ```
 
-Resposta esperada:
+Resposta esperada (HTTP `200`):
 
 ```json
-{"status": "ok", "service": "lacrei-saude-devops-api"}
+{"status": "ok", "service": "lacrei-saude-devops-api", "checks": {"database": "ok"}}
 ```
 
 ### 2. Rodando com Docker
+
+O `Dockerfile` utiliza **build multi-stage** baseado em `python:3.13-slim`:
+- O estágio `builder` cria um virtualenv isolado em `/opt/venv` e instala apenas `requirements.txt` com `--no-cache-dir`, sem incluir `ruff` ou `bandit` na imagem final.
+- O estágio `runtime` cria o usuário não-root `appuser` (UID/GID `10001`), copia `/opt/venv` e o código com `--chown=appuser:appgroup`, configura `HEALTHCHECK` usando `urllib.request` nativo do Python e inicia o **Gunicorn** na porta `8000`.
 
 1. Faça o build da imagem:
 
@@ -95,111 +169,203 @@ Resposta esperada:
 docker build -t lacrei-saude-devops-api:local .
 ```
 
-2. Execute o container passando as variáveis de ambiente de forma segura (sem embutir segredos na imagem):
+2. Confirme que o container executa como usuário não-root (deve retornar `10001`):
+
+```bash
+docker run --rm lacrei-saude-devops-api:local id -u
+```
+
+3. Execute o container injetando as variáveis de ambiente em tempo de execução:
 
 ```bash
 docker run -d --name lacrei-api -p 8000:8000 \
   -e DJANGO_SECRET_KEY="chave-local-apenas-para-teste" \
   -e DJANGO_DEBUG="False" \
   -e DJANGO_ALLOWED_HOSTS="localhost,127.0.0.1" \
+  -e CORS_ALLOWED_ORIGINS="http://localhost:3000" \
+  -e DJANGO_SECURE_SSL_REDIRECT="False" \
   lacrei-saude-devops-api:local
 ```
 
-3. Valide o endpoint e os logs em `stdout`/`stderr`:
+4. Valide o endpoint e os logs em `stdout`/`stderr`:
 
 ```bash
 curl http://127.0.0.1:8000/health
 docker logs lacrei-api
 ```
 
-4. Para parar e remover o container:
+5. Remova o container ao finalizar:
 
 ```bash
 docker rm -f lacrei-api
 ```
 
-## Fluxo de CI/CD
+### 3. Rodando com Docker Compose
 
-O pipeline é acionado automaticamente em `push` e `pull_request` para a branch `main`.
+O arquivo `docker-compose.yml` permite subir a API com um único comando, já com valores padrão seguros para desenvolvimento local, exposição da porta `8000:8000` e `healthcheck` configurado:
 
-```mermaid
-flowchart LR
-    A["Push ou Pull Request (main)"] --> B["Job 1: lint-and-test"]
-    B --> C["Ruff Lint e Format Check"]
-    C --> D["Testes Django (manage.py test)"]
-    D --> E["Job 2: docker-build"]
-    E --> F["Build da Imagem Docker (Buildx)"]
-    F --> G["Smoke Test (/health) e Verificação de Logs"]
+```bash
+docker compose up --build -d
+curl http://127.0.0.1:8000/health
+docker compose logs -f
 ```
 
-### Etapas do Pipeline
+Para encerrar e remover os recursos locais do Compose:
 
-1. **Lint e Formatação (`ruff`):** garante padrão de código limpo e detecção precoce de erros de sintaxe ou imports.
-2. **Testes Automatizados (`manage.py test`):** valida o comportamento do endpoint `/health`, rejeição de métodos não permitidos (`405` em `POST`) e presença de cabeçalhos de segurança.
-3. **Build Docker e Smoke Test:** constrói a imagem com cache do GitHub Actions (`type=gha`), sobe o container em execução isolada, valida resposta HTTP `200` no `/health` e exibe os logs emitidos pelo Gunicorn/Django.
+```bash
+docker compose down
+```
 
-## Estratégia de Deploy (Arquitetura Proposta na AWS)
+## Fluxo de CI/CD
 
-Embora o deploy em nuvem seja opcional neste desafio, a arquitetura recomendada para produção na AWS prioriza segurança, alta disponibilidade e baixo esforço operacional:
+### Pipeline de Integração Contínua (`.github/workflows/ci.yml`)
 
-1. **Registry de Imagens (Amazon ECR):** a cada merge na `main`, o pipeline autentica via **OIDC** (OpenID Connect, sem chaves IAM estáticas) e envia a imagem Docker marcada com a tag imutável do commit (`${{ github.sha }}`).
-2. **Computação (AWS ECS com Fargate):** executa os containers sem necessidade de gerenciar servidores EC2, mantendo o princípio de usuário não-root e escalabilidade automática (Auto Scaling) baseada em CPU/memória.
-3. **Entrada e TLS (Application Load Balancer + ACM):** todo o tráfego externo passa pelo ALB com redirecionamento obrigatório de HTTP (`80`) para HTTPS (`443`), utilizando certificado gerenciado pelo **AWS Certificate Manager (ACM)**. O ALB consulta periodicamente o endpoint `/health` para rotear tráfego apenas para tasks saudáveis.
-4. **Segredos (AWS Secrets Manager):** variáveis sensíveis como `DJANGO_SECRET_KEY` e credenciais de banco são armazenadas no Secrets Manager e injetadas na Task Definition em tempo de execução, nunca no código ou na imagem.
-5. **Rede e Acesso (VPC + IAM):** tasks do ECS em sub-redes privadas (sem IP público direto), Security Groups permitindo entrada apenas da porta `8000` vinda do ALB e roles IAM seguindo estritamente o princípio do menor privilégio.
+Acionado automaticamente em `push` e `pull_request` para a branch `main`, com permissão mínima (`permissions: contents: read`), composto por 4 jobs:
+
+1. **`lint-test-security`:** instala Python 3.13 (com cache para `requirements*.txt`) e `requirements-dev.txt`, executa `ruff check .`, `ruff format --check .`, `bandit -r app health -ll`, `python manage.py check` e `python manage.py test --verbosity=2` (utilizando `secrets.DJANGO_SECRET_KEY` ou fallback efêmero exclusivo para testes em CI).
+2. **`terraform-validate`:** valida todos os arquivos em `infra/` com `hashicorp/setup-terraform@v3`, executando `terraform fmt -check`, `terraform init -backend=false` e `terraform validate`.
+3. **`docker-build-and-scan`:** depende de `lint-test-security`. Constrói a imagem com Docker Buildx e cache do GitHub Actions (`type=gha`), confirma `id -u` igual a `10001`, sobe o container para um smoke test real em `http://127.0.0.1:8000/health` (validando retorno JSON `status == "ok"`), exibe `docker logs` e executa scan de vulnerabilidades com `aquasecurity/trivy-action@0.28.0` (`severity: CRITICAL,HIGH`, `ignore-unfixed: true`, `exit-code: "0"` para relatório não bloqueante).
+4. **`notify-failure`:** executa apenas em caso de falha (`if: failure()`) em qualquer um dos três jobs anteriores. Envia notificação para `secrets.SLACK_WEBHOOK_URL` ou imprime aviso orientando como habilitar o secret no repositório.
+
+### Pipeline de Entrega Contínua e Rollback (`.github/workflows/cd-aws.yml`)
+
+Acionado manualmente via `workflow_dispatch` (evitando custos acidentais em AWS a cada commit de estudo), recebendo os parâmetros `action` (`deploy` ou `rollback`) e `rollback_image_tag`:
+
+- **Autenticação segura sem chaves estáticas:** usa `permissions: id-token: write` e `aws-actions/configure-aws-credentials@v4` para assumir a role configurada em `secrets.AWS_OIDC_ROLE_ARN`.
+- **Modo `deploy`:** realiza login no Amazon ECR, constrói e publica a imagem com a tag imutável do commit (`${{ github.sha }}`).
+- **Modo `rollback`:** valida previamente no ECR se a `rollback_image_tag` informada existe via `aws ecr describe-images`.
+- **Atualização do ECS:** baixa a Task Definition atual (`lacrei-saude-api-prod`), renderiza uma nova revisão apontando para a imagem alvo, registra a revisão, atualiza o serviço (`aws ecs update-service --force-new-deployment`) e aguarda estabilização (`aws ecs wait services-stable`). Ao final (`if: always()`), envia o status para o Slack caso `secrets.SLACK_WEBHOOK_URL` esteja definido.
+
+## Estratégia de Deploy na AWS e Guia Prático com Terraform (`infra/`)
+
+### Recursos Provisionados
+
+- **Rede (`infra/network.tf`):** VPC dedicada (`10.0.0.0/16`) com DNS habilitado, 2 sub-redes públicas em AZs diferentes, Internet Gateway, tabela de rotas e dois Security Groups (`alb-sg` aceitando 80/443 da internet e `ecs-tasks-sg` aceitando TCP `8000` apenas do `alb-sg`).
+- **Load Balancing e TLS (`infra/alb.tf`):** ALB externo com `drop_invalid_header_fields = true`, listener HTTP `80` com redirecionamento `301` para HTTPS `443`, listener HTTPS `443` usando `ELBSecurityPolicy-TLS13-1-2-2021-06` + certificado ACM, e Target Group com health check em `/health` esperando código `200`.
+- **Registry e Segredos (`infra/ecr.tf` e `infra/secrets.tf`):** repositório ECR `lacrei-saude-api-prod` com `image_tag_mutability = "IMMUTABLE"`, `scan_on_push = true`, criptografia AES256 e retenção máxima das 10 imagens mais recentes; além de segredo no AWS Secrets Manager para `DJANGO_SECRET_KEY`.
+- **Computação e Auto Scaling (`infra/ecs.tf`):** cluster ECS com Container Insights ativo, Task Definition Fargate (`256` CPU / `512` MiB), injeção de `DJANGO_SECRET_KEY` via Secrets Manager, serviço ECS com `deployment_circuit_breaker` e Auto Scaling por CPU (mínimo `1`, máximo `3`, alvo de `75%`).
+- **IAM e OIDC (`infra/iam.tf`):** `ecs_task_execution` restrita ao pull no ECR, escrita no CloudWatch Log Group e leitura exata do ARN do segredo; `ecs_task` mínima; e provedor/role OIDC do GitHub Actions restrita ao repositório informado em `var.github_repository`.
+
+### Passo a Passo para Provisionar
+
+1. **Pré-requisitos:** Terraform `>= 1.6.0` (ou Docker com `hashicorp/terraform:1.10`), AWS CLI configurado com permissões adequadas e um certificado emitido/validado no **AWS Certificate Manager (ACM)** na região `sa-east-1`.
+2. **Crie o arquivo de variáveis local (não versionado pelo `.gitignore`):**
+
+```bash
+cd infra
+cp terraform.tfvars.example terraform.tfvars
+```
+
+Edite `infra/terraform.tfvars` informando seu `acm_certificate_arn` real, `cors_allowed_origins`, `github_repository` e, opcionalmente, `alert_email` para receber alertas do SNS.
+
+3. **Inicialize, planeje e aplique:**
+
+```bash
+terraform init
+terraform plan -out=tfplan
+terraform apply tfplan
+```
+
+4. **Cadastre o segredo `DJANGO_SECRET_KEY` fora do Terraform** (evitando gravar segredos em código ou `terraform.tfstate`):
+
+```bash
+aws secretsmanager put-secret-value \
+  --secret-id lacrei-saude-api-prod/django-secret-key \
+  --secret-string "sua-chave-secreta-forte-e-aleatoria" \
+  --region sa-east-1
+```
+
+5. **Configure os segredos no GitHub Actions:**
+   - Em *Repository Settings > Secrets and variables > Actions*, crie `AWS_OIDC_ROLE_ARN` com o valor do output `github_actions_role_arn` gerado pelo Terraform.
+   - Opcionalmente, adicione `SLACK_WEBHOOK_URL` para receber notificações de falha no CI e resultados do CD.
+   - Execute o workflow **CD AWS ECS Fargate** com `action = deploy` para publicar a primeira imagem pelo commit SHA e atualizar o serviço ECS.
+
+### Cuidados com Custos (Free Tier) e Destruição Obrigatória
+
+- **Atenção a cobranças contínuas:** recursos como Application Load Balancer, endereços IPv4 públicos e tasks ECS Fargate em execução 24/7 geram cobrança por hora após eventuais créditos/franquias do AWS Free Tier. A configuração padrão usa `desired_count = 1`, `256` CPU (0.25 vCPU), `512` MiB e evita NAT Gateway para manter o custo enxuto em laboratório.
+- **Destruição obrigatória após testes ou avaliação:** execute o comando abaixo dentro de `infra/` assim que terminar de validar o ambiente em nuvem (o segredo no Secrets Manager foi configurado com `recovery_window_in_days = 0` para permitir limpeza completa):
+
+```bash
+cd infra
+terraform destroy
+```
+
+## Monitoramento e Alertas (Diferenciais)
+
+Toda a observabilidade em nuvem está definida em `infra/monitoring.tf` e `infra/ecs.tf`:
+
+- **CloudWatch Logs:** grupo `/ecs/lacrei-saude-api-prod` com retenção configurada para `14` dias (`retention_in_days = 14`), recebendo os fluxos `stdout` e `stderr` do Gunicorn e Django.
+- **ECS Container Insights:** habilitado no cluster (`containerInsights = "enabled"`) para visibilidade granular de CPU, memória e rede das tasks.
+- **CloudWatch Dashboard:** painel `lacrei-saude-api-prod-dashboard` com 4 gráficos (Utilização de CPU e Memória do ECS, RequestCount e códigos HTTP 2XX/4XX/5XX do ALB, Tempo de Resposta dos Targets e Contagem de Targets Saudáveis/Não Saudáveis).
+- **3 Metric Alarms integrados ao AWS SNS (`lacrei-saude-api-prod-alerts`):**
+  1. **Erros HTTP 5XX (`alb-target-5xx`):** dispara quando `HTTPCode_Target_5XX_Count >= 5` (soma em períodos de `60s`, por `2` períodos).
+  2. **Alvos Não Saudáveis (`alb-unhealthy-hosts`):** dispara quando `UnHealthyHostCount >= 1` no Target Group (máximo em `60s`, por `2` períodos).
+  3. **CPU Alta no ECS (`ecs-high-cpu`):** dispara quando `CPUUtilization > 80%` no serviço ECS (média em `60s`, por `2` períodos).
+  - Quando `var.alert_email` é preenchido, o Terraform cria automaticamente a assinatura de e-mail no tópico SNS.
+- **Alertas no Slack pelo GitHub Actions:** notificação imediata em caso de falha do CI (`notify-failure` em `ci.yml`) e resumo de status após execuções do workflow `cd-aws.yml`.
 
 ## Proposta de Rollback
 
-Para garantir recuperação rápida e segura em caso de falha após um deploy:
+A arquitetura contempla quatro camadas complementares de recuperação rápida:
 
-1. **Estratégia Principal (Blue/Green no ECS com ALB):**
-   - A nova versão (`Green`) sobe em paralelo à versão estável (`Blue`).
-   - O ALB só direciona tráfego para `Green` após o `/health` responder `200 OK` de forma consistente.
-   - Se ocorrer erro de aplicação ou aumento de latência/5xx, o listener do ALB volta imediatamente 100% do tráfego para o Target Group `Blue` em segundos.
-2. **Estratégia de Contingência (Revert de Imagem Docker por Tag Imutável):**
-   - Como todas as imagens no ECR são marcadas com o SHA do commit (`<repo>:<sha>`), nunca dependemos da tag mutável `latest`.
-   - Em caso de falha, atualiza-se a Task Definition do ECS para apontar para a revisão anterior (com a imagem `<sha-estavel>`) e força-se um novo deployment:
-     ```bash
-     aws ecs update-service --cluster lacrei-cluster --service lacrei-api --task-definition lacrei-api:<revisao-anterior>
-     ```
-3. **Rollback de Código no Git:**
-   - Caso a falha tenha origem no código recém-mesclado, executa-se `git revert <commit-problematico>` na branch `main` para preservar o histórico auditável e acionar automaticamente o pipeline de CI/CD com a versão corrigida.
+1. **Rollback Automático via ECS Deployment Circuit Breaker:** o serviço ECS possui `deployment_circuit_breaker { enable = true, rollback = true }`, com `deployment_minimum_healthy_percent = 100` e `deployment_maximum_percent = 200`. Se as novas tasks falharem no health check `/health`, o próprio ECS aborta a implantação e restaura a revisão saudável anterior sem intervenção humana.
+2. **Blue/Green Traffic Shift no ALB:** ao operar com dois Target Groups (`Blue` estável e `Green` candidata), o ALB valida o endpoint `/health` na versão `Green` antes de direcionar usuários. Em caso de regressão funcional após a virada, o listener HTTPS `443` retorna 100% do tráfego para `Blue` em segundos.
+3. **Reversão por Tag Imutável no Amazon ECR:** como o repositório ECR usa `image_tag_mutability = "IMMUTABLE"` e cada build de produção recebe a tag `${{ github.sha }}`, nunca há sobrescrita da tag `latest`. Para reverter, basta rodar o workflow `CD AWS ECS Fargate` (`cd-aws.yml`) selecionando `action = rollback` e informando o SHA estável em `rollback_image_tag`, ou executar diretamente:
+
+```bash
+aws ecs update-service \
+  --cluster lacrei-saude-api-prod-cluster \
+  --service lacrei-saude-api-prod-service \
+  --task-definition lacrei-saude-api-prod:<revisao-anterior> \
+  --force-new-deployment
+```
+
+4. **Rollback de Código no Git (`git revert`):** quando a falha decorre de alteração recém-mesclada na `main`, aplica-se `git revert <commit-problematico>`, mantendo histórico auditável e disparando o pipeline completo de CI antes de um novo deploy.
 
 ## Checklist de Segurança Aplicado
 
-- [x] **Proteção contra vazamento no Git:** `.env` e arquivos locais bloqueados no `.gitignore`; fornecido apenas `.env.example` com placeholders.
-- [x] **Gerenciamento de segredos:** ausência de segredos hardcoded; `DJANGO_SECRET_KEY` exigida via variável de ambiente quando `DEBUG=False` e uso de `secrets.DJANGO_SECRET_KEY` no GitHub Actions (com recomendação de AWS Secrets Manager em produção).
-- [x] **Container com usuário não-root:** `Dockerfile` cria e utiliza `appuser` (UID `10001`), reduzindo impacto de eventual comprometimento do processo.
-- [x] **Imagem enxuta e contexto limpo:** uso de `python:3.13-slim`, `--no-cache-dir` no `pip` e `.dockerignore` removendo `.git`, `.env` e caches do build.
-- [x] **CORS restritivo por padrão:** configurado via `django-cors-headers` com `CORS_ALLOWED_ORIGINS` controlado por variável de ambiente e `CORS_ALLOW_CREDENTIALS = False`.
-- [x] **Cabeçalhos de segurança:** `X_FRAME_OPTIONS = "DENY"`, `SECURE_CONTENT_TYPE_NOSNIFF = True` e cookies seguros habilitados quando `DEBUG=False`.
-- [x] **HTTPS/TLS e Menor Privilégio (arquitetados):** terminação TLS no ALB com ACM, tasks em sub-redes privadas e autenticação CI/CD via OIDC com permissões mínimas (`permissions: contents: read` no workflow).
+- [x] **Higiene de repositório (`.gitignore` e `.env.example`):** bloqueio de `.env`, `.env.*`, `db.sqlite3`, `.terraform/`, `*.tfstate` e `*.tfvars`; mantidos apenas templates de exemplo sem segredos.
+- [x] **Gerenciamento de segredos:** ausência de chaves hardcoded; `DJANGO_SECRET_KEY` obrigatória via variável de ambiente quando `DEBUG=False`, uso de GitHub Secrets no CI/CD e AWS Secrets Manager em produção.
+- [x] **CORS restritivo testado:** `CORS_ALLOW_ALL_ORIGINS = False`, `CORS_ALLOW_CREDENTIALS = False` e `CORS_ALLOWED_ORIGINS` controlada por variável de ambiente, validada por teste unitário comparando origem permitida e não permitida.
+- [x] **HTTPS/TLS e cabeçalhos de segurança:** terminação TLS 1.3 no ALB com certificado ACM (`ELBSecurityPolicy-TLS13-1-2-2021-06`), redirect HTTP 80 para HTTPS 443 (`301`), `SECURE_PROXY_SSL_HEADER`, `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE`, `SECURE_CONTENT_TYPE_NOSNIFF = True`, `X_FRAME_OPTIONS = "DENY"`, `SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"`, HSTS condicional e `SECURE_REDIRECT_EXEMPT = [r"^health/?$"]`.
+- [x] **Container endurecido:** build multi-stage em `python:3.13-slim`, usuário não-root `appuser` (UID `10001`), `.dockerignore` enxuto e ausência de ferramentas de desenvolvimento ou scripts shell na imagem final.
+- [x] **Menor privilégio em IAM e OIDC:** pipeline de CI com `permissions: contents: read`; pipeline de CD sem credenciais IAM estáticas via OIDC (`repo:<owner/repo>:*`); role de execução do ECS restrita ao repositório ECR, Log Group e ARN exato do segredo.
+- [x] **Análise estática e scan de vulnerabilidades:** **Bandit** (`bandit -r app health -ll`) no código Python e **Trivy** (`CRITICAL,HIGH`) na imagem Docker gerada pelo CI.
 
 ## Observabilidade
 
-- **Aplicação e Container:** `PYTHONUNBUFFERED=1` e `LOGGING` configurado para enviar logs formatados de `django` e `health` diretamente para `stdout`/`stderr`, além de `--access-logfile -` e `--error-logfile -` no Gunicorn. Isso permite inspeção imediata com `docker logs` e coleta nativa por agentes como AWS CloudWatch Logs.
-- **Pipeline CI/CD:** cada execução no GitHub Actions registra o detalhamento de lint, verbosidade dos testes (`--verbosity=2`) e saída de logs do container no smoke test.
+- **Logs estruturados em `stdout`/`stderr`:** `PYTHONUNBUFFERED=1` no container e configuração `LOGGING` em `app/settings.py` com `StreamHandler` para `django` e `health`, somados às flags `--access-logfile -` e `--error-logfile -` do Gunicorn, sem registro de segredos ou dados sensíveis.
+- **Endpoint `/health` com checagem real de dependência:** as views `GET /health` e `GET /health/` executam `connection.ensure_connection()` para validar conectividade com o banco de dados:
+  - Sucesso: HTTP `200` com `{"status": "ok", "service": "lacrei-saude-devops-api", "checks": {"database": "ok"}}`.
+  - Falha de banco: HTTP `503` com `{"status": "error", "service": "lacrei-saude-devops-api", "checks": {"database": "unavailable"}}` e registro de erro via `logger.exception`.
+- **Visibilidade nos pipelines:** execução dos testes com `--verbosity=2`, impressão do `docker logs` durante o smoke test, tabela do Trivy e checagens de formatação/validação do Terraform registradas no GitHub Actions.
 
 ## Erros Encontrados, Decisões Técnicas e Melhorias Futuras
 
-### Erros e Ajustes Durante a Construção
-- **Falha de startup sem `DJANGO_SECRET_KEY` com `DEBUG=False`:** ao testar a aplicação em modo de produção local (`DEBUG=False`), o Django levantou `ValueError` corretamente porque a chave não estava definida. Isso confirmou a proteção contra execução insegura em produção e orientou o uso explícito da variável de ambiente tanto no `docker run` quanto no workflow do GitHub Actions.
-- **Compatibilidade de rota `/health` com e sem barra final:** para evitar redirecionamentos `301` indesejados em health checks de Load Balancers que chamam `/health` sem barra final, ambas as rotas (`health` e `health/`) foram mapeadas diretamente em `app/urls.py`.
+### Erros e Ajustes Reais Durante a Construção
+
+- **Falha intencional sem `DJANGO_SECRET_KEY` quando `DEBUG=False`:** ao executar a aplicação em modo de produção local sem definir `DJANGO_SECRET_KEY`, o `app/settings.py` levantou `ValueError`, validando a trava contra inicialização insegura (comportamento coberto por teste unitário dedicado).
+- **Prevenção de loop `301` em health checks com `DJANGO_SECURE_SSL_REDIRECT`:** o ALB Target Group e o `HEALTHCHECK` do Docker consultam `http://<host>:8000/health` internamente sem cabeçalho HTTPS. Para evitar redirecionamentos `301` que marcariam o container como não saudável, foi configurado `SECURE_REDIRECT_EXEMPT = [r"^health/?$"]` e o mapeamento explícito de `health` e `health/` em `app/urls.py`.
+- **Separação de `requirements.txt` e `requirements-dev.txt`:** inicialmente ferramentas de qualidade poderiam acabar na imagem final; a divisão permitiu que o estágio `builder` do Docker instale apenas runtime (`Django`, `django-cors-headers`, `gunicorn`), mantendo `ruff` e `bandit` restritos ao ambiente local e ao CI.
+- **Uso de `ruff --no-cache` em containers sem escrita de cache:** ao validar lint e formatação dentro de containers montados com restrições de permissão ou sem diretório gravável de cache, o uso de `--no-cache` evitou falhas ao gravar `.ruff_cache`.
+- **Tags imutáveis no ECR (`IMMUTABLE`):** impede reutilização silenciosa de tags como `latest` em produção, exigindo uso da tag única `${{ github.sha }}` no `cd-aws.yml` e garantindo rastreabilidade entre commit, imagem e revisão do ECS.
 
 ### Decisões Técnicas
-- **Escolha do `pip` + `requirements.txt`:** opção simples, rápida e amplamente suportada no `python:3.13-slim` e no cache nativo do GitHub Actions.
-- **Healthcheck sem `curl` no container:** o `HEALTHCHECK` do `Dockerfile` utiliza `urllib.request` nativo do Python 3.13, evitando instalar pacotes extras no sistema operacional da imagem.
-- **Gunicorn como servidor WSGI:** escolhido no lugar do `runserver` do Django por ser adequado para produção e suportar múltiplos workers com logs em `stdout`/`stderr`.
 
-### Melhorias Futuras Propostas
-- Provisionamento da infraestrutura AWS (VPC, ECR, ECS Fargate, ALB, ACM e CloudWatch) usando **Terraform** com estado remoto em S3.
-- Adição de verificação de vulnerabilidades na imagem Docker (ex.: **Trivy**) e análise estática de segurança em Python (ex.: **Bandit**) no pipeline de CI.
-- Endpoint `/health/ready` separado para checar conectividade com banco de dados relacional (PostgreSQL/RDS) e cache em produção.
-- Configuração de alarmes no **AWS CloudWatch** integrados ao **AWS SNS** ou Slack para taxa de erros 5xx e falha de health check.
+- **Gunicorn + `urllib.request` nativo no `HEALTHCHECK`:** substitui o `runserver` por servidor WSGI de produção e elimina a necessidade de instalar `curl` na imagem `python:3.13-slim`.
+- **Separação entre CI contínuo e CD manual:** evita execuções automáticas contra a AWS a cada commit de estudo, mantendo validação completa em toda PR/push e deploy controlado sob demanda.
+- **Sub-redes públicas com Security Group estrito vs NAT Gateway:** opção consciente para manter o laboratório compatível com controle de custos do Free Tier sem abrir a porta da aplicação (`8000`) para a internet.
+
+### Melhorias Futuras
+
+- Migração para **Amazon RDS (PostgreSQL)** em sub-redes privadas isoladas, acompanhada de NAT Gateway ou VPC Endpoints para ECR, Secrets Manager e CloudWatch.
+- Ativação de **backend remoto Terraform** em bucket S3 criptografado com tabela DynamoDB para lock de estado (estrutura comentada pronta em `infra/versions.tf`).
+- Inclusão de **AWS WAF** no Application Load Balancer e rate limiting na borda.
+- Evolução do scan Trivy no CI para modo bloqueante (`exit-code: "1"`) após política formal de triagem e exceção de CVEs.
 
 ## Uso de IA e Refatoração
 
-Neste projeto, foi utilizado assistente de IA (Antigravity / Gemini) como apoio passo a passo para estruturar a aplicação Django, configurar o `Dockerfile`, montar o workflow do GitHub Actions e revisar a documentação.
+Durante o desenvolvimento, ferramentas de IA generativa foram utilizadas como apoio técnico para estruturar a API Django, elaborar o pipeline CI/CD, escrever os módulos Terraform e revisar a documentação.
 
-- **Cuidados com LGPD e Segurança:** nenhum segredo real, token de acesso ou dado pessoal foi enviado nos prompts; todas as variáveis foram tratadas com placeholders.
-- **Limitações observadas e refatoração:** a primeira abordagem simples de `settings.py` poderia deixar uma chave padrão ativa mesmo com `DEBUG=False`, o que foi refatorado para lançar exceção explícita caso `DJANGO_SECRET_KEY` não seja informada em produção. Além disso, o `HEALTHCHECK` foi refatorado para usar `urllib.request` nativo em vez de depender de `curl` na imagem `slim`, e todos os comandos de lint, testes e build Docker foram validados diretamente em ambiente local antes da entrega.
+- **Conformidade com a LGPD e Segurança:** nenhum segredo real, credencial AWS, chave privada ou dado pessoal foi enviado em prompts; todas as configurações sensíveis foram tratadas exclusivamente por meio de placeholders (`.env.example` e `infra/terraform.tfvars.example`).
+- **Verificação e Refatoração Aplicadas:** o código passou por múltiplas rodadas de revisão e testes automatizados em ambiente containerizado, resultando em refatorações concretas sobre a versão inicial: exigência explícita de `DJANGO_SECRET_KEY` fora do modo debug, checagem real de conectividade de banco no `/health`, isenção do `/health` no redirect SSL, build Docker multi-stage sem usuário `root`, separação entre dependências de runtime e desenvolvimento, e criação da infraestrutura completa em Terraform com circuit breaker, OIDC e alarmes no CloudWatch/SNS.

@@ -1,0 +1,13 @@
+project_name         = "lacrei-saude-api"
+environment          = "prod"
+aws_region           = "sa-east-1"
+vpc_cidr             = "10.0.0.0/16"
+container_port       = 8000
+container_cpu        = 256
+container_memory     = 512
+desired_count        = 1
+image_tag            = "latest"
+acm_certificate_arn  = "arn:aws:acm:sa-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+alert_email          = ""
+cors_allowed_origins = "https://app.lacreisaude.com.br"
+github_repository    = "zlluska/lacrei-saude-devops"
