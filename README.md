@@ -9,7 +9,7 @@ A solução foi projetada para equilibrar simplicidade operacional, segurança p
 - **Aplicação (`app/` e `health/`):** API Django 5 servida por **Gunicorn**, com endpoint `GET /health` (e `GET /health/`) validando conectividade com o banco de dados, cabeçalhos de segurança HTTP, CORS restritivo por variável de ambiente e logs direcionados a `stdout`/`stderr`.
 - **Containerização (`Dockerfile` e `docker-compose.yml`):** imagem `python:3.13-slim` construída em dois estágios (`builder` e `runtime`), executando sem privilégios de `root` (`appuser`, UID `10001`), sem ferramentas de desenvolvimento na imagem final e com `HEALTHCHECK` nativo em Python.
 - **CI/CD (`.github/workflows/`):** pipeline de integração contínua (`ci.yml`) com lint, formatação, análise estática de segurança (SAST), testes unitários, validação Terraform, build Docker, smoke test e varredura Trivy; além de pipeline de entrega contínua e rollback (`cd-aws.yml`) autenticado via **AWS OIDC**.
-- **Infraestrutura AWS (`infra/`):** provisionamento completo com Terraform usando ALB com redirecionamento HTTP para HTTPS (TLS 1.3 via ACM), ECS Fargate com Deployment Circuit Breaker e Auto Scaling, ECR com tags imutáveis, Secrets Manager, IAM com menor privilégio, CloudWatch Logs, Dashboard, Alarmes e tópicos SNS.
+- **Infraestrutura AWS (`infra/`):** provisionamento completo com Terraform suportando dois modos de TLS: **HTTPS turn-key via CloudFront (`https://*.cloudfront.net/health`)** sem necessidade de domínio próprio quando `acm_certificate_arn` fica vazio (protegendo o ALB com o cabeçalho `X-Origin-Verify`), ou **HTTPS direto no ALB (TLS 1.3 via ACM)** quando `acm_certificate_arn` é informado; além de ECS Fargate com Deployment Circuit Breaker e Auto Scaling, ECR com `force_delete = true` e tags imutáveis, Secrets Manager com geração inicial automática de `DJANGO_SECRET_KEY`, IAM com menor privilégio, CloudWatch Logs, Dashboard, Alarmes e tópicos SNS.
 
 ### Arquitetura da Infraestrutura AWS
 
@@ -17,8 +17,9 @@ A solução foi projetada para equilibrar simplicidade operacional, segurança p
 
 ```mermaid
 flowchart LR
-    User["Cliente / Usuário"] -->|"HTTP 80 (redirect 301)"| ALB["Application Load Balancer"]
-    User -->|"HTTPS 443 (TLS 1.3 / ACM)"| ALB
+    User["Cliente / Usuário"] -->|"HTTPS 443 (TLS *.cloudfront.net)"| CF["Amazon CloudFront (sem domínio próprio)"]
+    CF -->|"HTTP 80 + X-Origin-Verify"| ALB["Application Load Balancer"]
+    User -.->|"Opcional (se acm_certificate_arn definido): HTTPS 443"| ALB
     ALB -->|"HTTP 8000 (Health Check /health)"| TG["ALB Target Group"]
     TG -->|"TCP 8000 (apenas ALB SG)"| ECS["ECS Fargate Service (non-root UID 10001)"]
     ECS -->|"Pull de imagem imutável"| ECR["Amazon ECR (scan on push / AES256)"]
@@ -73,18 +74,22 @@ flowchart TD
 │   ├── views.py                        # Endpoint GET /health com validação de banco de dados
 │   └── tests.py                        # 7 testes unitários (health, 405, 503, headers, CORS e secret key)
 ├── infra/
-│   ├── .terraform.lock.hcl             # Lockfile do provedor AWS (v5.100.0)
-│   ├── alb.tf                          # Application Load Balancer, Target Group e Listeners 80/443
-│   ├── ecr.tf                          # Repositório ECR imutável, scan on push e lifecycle policy
+│   ├── .terraform.lock.hcl             # Lockfile dos provedores AWS e Random
+│   ├── alb.tf                          # ALB, Target Group, listeners condicionais (ACM ou CloudFront X-Origin-Verify)
+│   ├── cloudfront.tf                   # Distribuição CloudFront HTTPS padrão + segredo X-Origin-Verify
+│   ├── ecr.tf                          # Repositório ECR imutável (force_delete = true), scan on push e lifecycle policy
 │   ├── ecs.tf                          # Cluster ECS (Container Insights), Task Definition, Service e Auto Scaling
 │   ├── iam.tf                          # Roles de menor privilégio (ECS Execution/Task e GitHub OIDC)
 │   ├── monitoring.tf                   # CloudWatch Log Group, Dashboard, 3 Metric Alarms e SNS
 │   ├── network.tf                      # VPC, 2 subnets públicas, IGW, Route Table e Security Groups
-│   ├── outputs.tf                      # Outputs úteis (ECR URL, ALB DNS, Cluster, Service, SNS e Role OIDC)
-│   ├── secrets.tf                      # AWS Secrets Manager para DJANGO_SECRET_KEY
-│   ├── terraform.tfvars.example        # Modelo de variáveis Terraform sem valores reais
+│   ├── outputs.tf                      # Outputs úteis (public_https_url, health_endpoint_url, ECR, ALB, ECS, OIDC)
+│   ├── secrets.tf                      # AWS Secrets Manager + geração inicial aleatória de DJANGO_SECRET_KEY
+│   ├── terraform.tfvars.example        # Modelo de variáveis Terraform sem valores reais (acm_certificate_arn = "")
 │   ├── variables.tf                    # Declaração das variáveis da infraestrutura
-│   └── versions.tf                     # Versão do Terraform (>= 1.6.0), provider AWS (~> 5.0) e exemplo S3 backend
+│   └── versions.tf                     # Versão do Terraform (>= 1.6.0), providers AWS (~> 5.0) e Random (~> 3.6)
+├── scripts/
+│   ├── deploy-aws.ps1                  # Deploy turn-key na AWS via Docker (sem instalar Terraform/AWS CLI no host)
+│   └── destroy-aws.ps1                 # Destruição completa da infraestrutura AWS via Docker
 ├── .dockerignore                       # Exclusão de arquivos de infra, CI, git e dev do contexto Docker
 ├── .env.example                        # Modelo de variáveis de ambiente locais
 ├── .gitignore                          # Bloqueio de .env, caches Python, db.sqlite3 e arquivos .tfstate/.tfvars
@@ -241,32 +246,31 @@ Acionado manualmente via `workflow_dispatch` (evitando custos acidentais em AWS 
 ### Recursos Provisionados
 
 - **Rede (`infra/network.tf`):** VPC dedicada (`10.0.0.0/16`) com DNS habilitado, 2 sub-redes públicas em AZs diferentes, Internet Gateway, tabela de rotas e dois Security Groups (`alb-sg` aceitando 80/443 da internet e `ecs-tasks-sg` aceitando TCP `8000` apenas do `alb-sg`).
-- **Load Balancing e TLS (`infra/alb.tf`):** ALB externo com `drop_invalid_header_fields = true`, listener HTTP `80` com redirecionamento `301` para HTTPS `443`, listener HTTPS `443` usando `ELBSecurityPolicy-TLS13-1-2-2021-06` + certificado ACM, e Target Group com health check em `/health` esperando código `200`.
-- **Registry e Segredos (`infra/ecr.tf` e `infra/secrets.tf`):** repositório ECR `lacrei-saude-api-prod` com `image_tag_mutability = "IMMUTABLE"`, `scan_on_push = true`, criptografia AES256 e retenção máxima das 10 imagens mais recentes; além de segredo no AWS Secrets Manager para `DJANGO_SECRET_KEY`.
+- **Load Balancing, CloudFront e TLS (`infra/alb.tf` e `infra/cloudfront.tf`):**
+  - **Modo padrão Free Tier sem domínio (`acm_certificate_arn = ""`):** cria uma distribuição **Amazon CloudFront** com certificado TLS gerenciado (`*.cloudfront.net`) redirecionando HTTP para HTTPS, repassando requisições sem cache (`min_ttl = 0`, `default_ttl = 0`, `max_ttl = 0`) ao ALB com o cabeçalho secreto `X-Origin-Verify` (gerado via `random_password`). O listener HTTP `80` do ALB aceita e encaminha para o Target Group **exclusivamente** requisições que possuam esse cabeçalho válido, retornando HTTP `403` para acessos diretos ao DNS do ALB.
+  - **Modo com domínio próprio (`acm_certificate_arn` preenchido):** mantém os listeners HTTP `80` (redirect `301` para `443`) e HTTPS `443` direto no ALB com `ELBSecurityPolicy-TLS13-1-2-2021-06` e certificado ACM.
+- **Registry e Segredos (`infra/ecr.tf` e `infra/secrets.tf`):** repositório ECR `lacrei-saude-api-prod` com `image_tag_mutability = "IMMUTABLE"`, `force_delete = true` (permitindo `terraform destroy` limpo mesmo com imagens publicadas), `scan_on_push = true`, criptografia AES256 e retenção das 10 imagens mais recentes; além de segredo no AWS Secrets Manager populado na criação inicial com `random_password` (`length = 50`) e `lifecycle { ignore_changes = [secret_string] }`, evitando `ResourceInitializationError` no primeiro boot do ECS e permitindo rotação fora do Terraform.
 - **Computação e Auto Scaling (`infra/ecs.tf`):** cluster ECS com Container Insights ativo, Task Definition Fargate (`256` CPU / `512` MiB), injeção de `DJANGO_SECRET_KEY` via Secrets Manager, serviço ECS com `deployment_circuit_breaker` e Auto Scaling por CPU (mínimo `1`, máximo `3`, alvo de `75%`).
 - **IAM e OIDC (`infra/iam.tf`):** `ecs_task_execution` restrita ao pull no ECR, escrita no CloudWatch Log Group e leitura exata do ARN do segredo; `ecs_task` mínima; e provedor/role OIDC do GitHub Actions restrita ao repositório informado em `var.github_repository`.
 
-### Passo a Passo para Provisionar
+### Passo a Passo para Provisionar (Turn-Key no Windows com Docker)
 
-1. **Pré-requisitos:** Terraform `>= 1.6.0` (ou Docker com `hashicorp/terraform:1.10`), AWS CLI configurado com permissões adequadas e um certificado emitido/validado no **AWS Certificate Manager (ACM)** na região `sa-east-1`.
-2. **Crie o arquivo de variáveis local (não versionado pelo `.gitignore`):**
+Não é necessário instalar Terraform nem AWS CLI na máquina local. Os scripts em `scripts/` executam `hashicorp/terraform:1.10` e `amazon/aws-cli` diretamente em containers Docker, aceitando credenciais locais via `$HOME\.aws` (montado em modo leitura) ou variáveis `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` e `AWS_REGION`.
 
-```bash
-cd infra
-cp terraform.tfvars.example terraform.tfvars
+1. **Configure suas credenciais AWS localmente** (em `$HOME\.aws\credentials` ou variáveis de ambiente da sessão PowerShell) e garanta que o Docker Desktop esteja em execução.
+2. **Execute o deploy completo com um comando:**
+
+```powershell
+.\scripts\deploy-aws.ps1
 ```
 
-Edite `infra/terraform.tfvars` informando seu `acm_certificate_arn` real, `cors_allowed_origins`, `github_repository` e, opcionalmente, `alert_email` para receber alertas do SNS.
+O script executa automaticamente:
+   - Validação de identidade AWS via `sts get-caller-identity`.
+   - `terraform init` e criação inicial do repositório ECR (`-target=aws_ecr_repository.app`).
+   - Login no ECR, build da imagem Docker multi-stage e push com a tag imutável do commit Git atual (`:<commit_sha>`).
+   - `terraform apply -auto-approve` da stack completa (VPC, ALB, CloudFront HTTPS, Secrets Manager, ECS Fargate, CloudWatch e IAM OIDC) e exibição das URLs `public_https_url` e `health_endpoint_url`.
 
-3. **Inicialize, planeje e aplique:**
-
-```bash
-terraform init
-terraform plan -out=tfplan
-terraform apply tfplan
-```
-
-4. **Cadastre o segredo `DJANGO_SECRET_KEY` fora do Terraform** (evitando gravar segredos em código ou `terraform.tfstate`):
+3. **(Opcional) Uso com domínio próprio e ACM ou execução manual do Terraform:** caso deseje usar certificado ACM direto no ALB, copie `infra/terraform.tfvars.example` para `infra/terraform.tfvars`, preencha `acm_certificate_arn`, e execute normalmente. Para rotacionar a chave `DJANGO_SECRET_KEY` fora do estado Terraform após o deploy:
 
 ```bash
 aws secretsmanager put-secret-value \
@@ -275,19 +279,18 @@ aws secretsmanager put-secret-value \
   --region sa-east-1
 ```
 
-5. **Configure os segredos no GitHub Actions:**
+4. **Configure os segredos no GitHub Actions:**
    - Em *Repository Settings > Secrets and variables > Actions*, crie `AWS_OIDC_ROLE_ARN` com o valor do output `github_actions_role_arn` gerado pelo Terraform.
    - Opcionalmente, adicione `SLACK_WEBHOOK_URL` para receber notificações de falha no CI e resultados do CD.
-   - Execute o workflow **CD AWS ECS Fargate** com `action = deploy` para publicar a primeira imagem pelo commit SHA e atualizar o serviço ECS.
+   - Execute o workflow **CD AWS ECS Fargate** com `action = deploy` para publicar novas versões pelo commit SHA e atualizar o serviço ECS.
 
 ### Cuidados com Custos (Free Tier) e Destruição Obrigatória
 
 - **Atenção a cobranças contínuas:** recursos como Application Load Balancer, endereços IPv4 públicos e tasks ECS Fargate em execução 24/7 geram cobrança por hora após eventuais créditos/franquias do AWS Free Tier. A configuração padrão usa `desired_count = 1`, `256` CPU (0.25 vCPU), `512` MiB e evita NAT Gateway para manter o custo enxuto em laboratório.
-- **Destruição obrigatória após testes ou avaliação:** execute o comando abaixo dentro de `infra/` assim que terminar de validar o ambiente em nuvem (o segredo no Secrets Manager foi configurado com `recovery_window_in_days = 0` para permitir limpeza completa):
+- **Destruição obrigatória após testes ou avaliação:** execute o script abaixo assim que terminar de validar o ambiente em nuvem (o segredo no Secrets Manager usa `recovery_window_in_days = 0` e o ECR usa `force_delete = true` para garantir remoção de 100% dos recursos):
 
-```bash
-cd infra
-terraform destroy
+```powershell
+.\scripts\destroy-aws.ps1
 ```
 
 ## Monitoramento e Alertas (Diferenciais)
@@ -327,7 +330,7 @@ aws ecs update-service \
 - [x] **Higiene de repositório (`.gitignore` e `.env.example`):** bloqueio de `.env`, `.env.*`, `db.sqlite3`, `.terraform/`, `*.tfstate` e `*.tfvars`; mantidos apenas templates de exemplo sem segredos.
 - [x] **Gerenciamento de segredos:** ausência de chaves hardcoded; `DJANGO_SECRET_KEY` obrigatória via variável de ambiente quando `DEBUG=False`, uso de GitHub Secrets no CI/CD e AWS Secrets Manager em produção.
 - [x] **CORS restritivo testado:** `CORS_ALLOW_ALL_ORIGINS = False`, `CORS_ALLOW_CREDENTIALS = False` e `CORS_ALLOWED_ORIGINS` controlada por variável de ambiente, validada por teste unitário comparando origem permitida e não permitida.
-- [x] **HTTPS/TLS e cabeçalhos de segurança:** terminação TLS 1.3 no ALB com certificado ACM (`ELBSecurityPolicy-TLS13-1-2-2021-06`), redirect HTTP 80 para HTTPS 443 (`301`), `SECURE_PROXY_SSL_HEADER`, `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE`, `SECURE_CONTENT_TYPE_NOSNIFF = True`, `X_FRAME_OPTIONS = "DENY"`, `SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"`, HSTS condicional e `SECURE_REDIRECT_EXEMPT = [r"^health/?$"]`.
+- [x] **HTTPS/TLS e cabeçalhos de segurança:** suporte a HTTPS turn-key via CloudFront (`*.cloudfront.net`) com proteção `X-Origin-Verify` no ALB ou terminação TLS 1.3 direta no ALB com certificado ACM (`ELBSecurityPolicy-TLS13-1-2-2021-06`), `SECURE_PROXY_SSL_HEADER`, `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE`, `SECURE_CONTENT_TYPE_NOSNIFF = True`, `X_FRAME_OPTIONS = "DENY"`, `SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"`, HSTS condicional e `SECURE_REDIRECT_EXEMPT = [r"^health/?$"]`.
 - [x] **Container endurecido:** build multi-stage em `python:3.13-slim`, usuário não-root `appuser` (UID `10001`), `.dockerignore` enxuto e ausência de ferramentas de desenvolvimento ou scripts shell na imagem final.
 - [x] **Menor privilégio em IAM e OIDC:** pipeline de CI com `permissions: contents: read`; pipeline de CD sem credenciais IAM estáticas via OIDC (`repo:<owner/repo>:*`); role de execução do ECS restrita ao repositório ECR, Log Group e ARN exato do segredo.
 - [x] **Análise estática e scan de vulnerabilidades:** **Bandit** (`bandit -r app health -ll`) no código Python e **Trivy** (`CRITICAL,HIGH`) na imagem Docker gerada pelo CI.

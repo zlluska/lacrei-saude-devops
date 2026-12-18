@@ -5,6 +5,7 @@
 Dockerfile
 docker-compose.yml
 infra
+scripts
 .env*
 requirements-dev.txt
 pyproject.toml

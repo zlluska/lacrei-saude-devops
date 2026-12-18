@@ -7,7 +7,9 @@ container_cpu        = 256
 container_memory     = 512
 desired_count        = 1
 image_tag            = "latest"
-acm_certificate_arn  = "arn:aws:acm:sa-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+# Leave acm_certificate_arn empty to serve HTTPS via CloudFront (*.cloudfront.net) with zero custom domain.
+# Set a valid ACM certificate ARN to terminate TLS directly on the ALB (HTTPS 443).
+acm_certificate_arn  = ""
 alert_email          = ""
 cors_allowed_origins = "https://app.lacreisaude.com.br"
 github_repository    = "zlluska/lacrei-saude-devops"

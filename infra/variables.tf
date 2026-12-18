@@ -53,8 +53,9 @@ variable "image_tag" {
 }
 
 variable "acm_certificate_arn" {
-  description = "ARN of the AWS Certificate Manager certificate for the ALB HTTPS listener."
+  description = "Optional ACM certificate ARN for direct ALB HTTPS on port 443. Leave empty to expose the API via CloudFront with the default *.cloudfront.net TLS certificate."
   type        = string
+  default     = ""
 }
 
 variable "alert_email" {

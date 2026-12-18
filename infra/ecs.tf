@@ -41,7 +41,7 @@ resource "aws_ecs_task_definition" "app" {
         },
         {
           name  = "DJANGO_ALLOWED_HOSTS"
-          value = "${aws_lb.main.dns_name},localhost,127.0.0.1"
+          value = "${aws_lb.main.dns_name},.cloudfront.net,localhost,127.0.0.1"
         },
         {
           name  = "CORS_ALLOWED_ORIGINS"
@@ -107,7 +107,11 @@ resource "aws_ecs_service" "app" {
     container_port   = var.container_port
   }
 
-  depends_on = [aws_lb_listener.https]
+  depends_on = [
+    aws_lb_target_group.app,
+    aws_lb_listener.https,
+    aws_lb_listener_rule.cloudfront_origin_verify,
+  ]
 
   lifecycle {
     ignore_changes = [desired_count]

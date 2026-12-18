@@ -9,8 +9,23 @@ output "alb_dns_name" {
 }
 
 output "alb_https_url" {
-  description = "HTTPS endpoint URL of the Application Load Balancer."
-  value       = "https://${aws_lb.main.dns_name}"
+  description = "Direct HTTPS endpoint URL of the Application Load Balancer (when acm_certificate_arn is set)."
+  value       = var.acm_certificate_arn != "" ? "https://${aws_lb.main.dns_name}" : ""
+}
+
+output "cloudfront_domain_name" {
+  description = "CloudFront distribution domain name (when acm_certificate_arn is empty)."
+  value       = var.acm_certificate_arn == "" ? aws_cloudfront_distribution.api[0].domain_name : ""
+}
+
+output "public_https_url" {
+  description = "Public browser-trusted HTTPS base URL for the API."
+  value       = var.acm_certificate_arn != "" ? "https://${aws_lb.main.dns_name}" : "https://${aws_cloudfront_distribution.api[0].domain_name}"
+}
+
+output "health_endpoint_url" {
+  description = "Public HTTPS /health endpoint URL."
+  value       = "${var.acm_certificate_arn != "" ? "https://${aws_lb.main.dns_name}" : "https://${aws_cloudfront_distribution.api[0].domain_name}"}/health"
 }
 
 output "ecs_cluster_name" {
