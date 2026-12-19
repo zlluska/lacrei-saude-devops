@@ -71,9 +71,9 @@ variable "cors_allowed_origins" {
 }
 
 variable "github_repository" {
-  description = "GitHub repository in owner/name format allowed to assume the CI/CD OIDC role."
+  description = "GitHub OIDC repository subject prefix without repo: (owner@id/name@id for immutable subjects, owner/name for legacy subjects). Only main may assume the deployment role."
   type        = string
-  default     = "zlluska/lacrei-saude-devops"
+  default     = "zlluska@204783680/lacrei-saude-devops@1502370619"
 }
 
 variable "create_github_oidc" {

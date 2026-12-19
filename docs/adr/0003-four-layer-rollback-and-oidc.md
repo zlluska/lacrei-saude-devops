@@ -12,7 +12,7 @@ Deployments em produção precisam conciliar agilidade na entrega contínua com 
 Adotamos três pilares integrados em `.github/workflows/cd-aws.yml`, `infra/ecr.tf`, `infra/iam.tf` e `infra/ecs.tf`:
 
 1. **Autenticação sem chaves estáticas via AWS IAM OIDC**:
-   - O provedor OIDC `token.actions.githubusercontent.com` (`aws_iam_openid_connect_provider.github`) e a role `aws_iam_role.github_actions` em `infra/iam.tf` restringem a federação por `aud = "sts.amazonaws.com"` e `sub = "repo:<github_repository>:*"`.
+   - O provedor OIDC `token.actions.githubusercontent.com` (`aws_iam_openid_connect_provider.github`) e a role `aws_iam_role.github_actions` em `infra/iam.tf` restringem a federação por `aud = "sts.amazonaws.com"` e `sub = "repo:<github_repository>:ref:refs/heads/main"`. O prefixo do repositório utiliza os identificadores imutáveis `owner@id/repo@id`, conforme o token observado no CloudTrail.
    - O workflow de CD solicita `permissions: id-token: write` e assume a role temporária via `aws-actions/configure-aws-credentials@v4`, com permissões restritas ao ECR, registro de Task Definitions, atualização do serviço ECS e `iam:PassRole` limitado às roles do ECS.
 
 2. **Tags imutáveis baseadas em SHA do Git no Amazon ECR**:
