@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$AwsRegion = $(if ($env:AWS_REGION) { $env:AWS_REGION } else { "us-east-2" }),
-    [string]$AwsProfile = $(if ($env:AWS_PROFILE) { $env:AWS_PROFILE } else { "lacrei-devops" }),
+    [string]$AwsProfile = $(if ($env:AWS_PROFILE) { $env:AWS_PROFILE } else { "lacrei-free" }),
     [bool]$CreateGithubOidc = $true
 )
 

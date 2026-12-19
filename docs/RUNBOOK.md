@@ -198,22 +198,22 @@ Para destruir todos os recursos provisionados na AWS sem deixar custos residuais
 
 1. No PowerShell, a partir da raiz do repositório, execute o script oficial:
    ```powershell
-   .\scripts\destroy-aws.ps1 -AwsRegion "us-east-2" -AwsProfile "lacrei-devops"
+   .\scripts\destroy-aws.ps1 -AwsRegion "us-east-2" -AwsProfile "lacrei-free"
    ```
    Caso o provedor OIDC do GitHub Actions não tenha sido criado (`create_github_oidc=false`), informe `-CreateGithubOidc $false`.
 2. Aguarde a conclusão do `terraform destroy` dentro do contêiner `hashicorp/terraform:1.10`.
 3. Verifique se não restaram tarefas ou clusters ativos e confirme o consumo no painel AWS Settings > Billing:
    ```bash
-   aws ecs list-clusters --region us-east-2 --profile lacrei-devops
-   aws ecr describe-repositories --region us-east-2 --profile lacrei-devops
+   aws ecs list-clusters --region us-east-2 --profile lacrei-free
+   aws ecr describe-repositories --region us-east-2 --profile lacrei-free
    ```
 4. Não faça commit de arquivos `infra/terraform.tfstate*` ou diretórios `infra/.terraform/` no repositório Git.
 
 ## 8. Evidencia Real de Drill de Rollback Executado na AWS (us-east-2)
 
-Em `2026-12-18`, foi executado um drill real completo de rollback e roll-forward no serviço ECS Fargate em produção (`us-east-2`), sem downtime durante as trocas de tarefas (`deployment_minimum_healthy_percent = 100`, `deployment_maximum_percent = 200`):
+Em `2026-12-18`, foi executado um drill real completo de rollback e roll-forward no serviço ECS Fargate do ambiente anterior em `us-east-2`, sem downtime durante as trocas de tarefas (`deployment_minimum_healthy_percent = 100`, `deployment_maximum_percent = 200`). Esse ambiente foi posteriormente descomissionado. Os dados abaixo preservam o histórico do experimento:
 
-- **Ambiente alvo:** Cluster `lacrei-saude-api-prod-cluster`, Serviço `lacrei-saude-api-prod-service`, Endpoint público `https://d1gsfjheyyzumf.cloudfront.net`
+- **Ambiente histórico:** Cluster `lacrei-saude-api-prod-cluster`, Serviço `lacrei-saude-api-prod-service`, endpoint anterior `https://d1gsfjheyyzumf.cloudfront.net`
 - **Revisão N (atual v2):** `lacrei-saude-api-prod:3` (imagem imutável ECR `8176ecdd767e94747b85748e5e976af2cdf79285`, com `readonlyRootFilesystem = true`)
 - **Revisão N-1 (anterior saudável):** `lacrei-saude-api-prod:2` (imagem imutável ECR `c597dde5897fbc83d487afe063ed711026683942`)
 - **Observação operacional de Task Definition:** como `skip_destroy` não estava habilitado no recurso `aws_ecs_task_definition.app`, a revisão `2` encontrava-se em estado `INACTIVE` após a substituição pelo Terraform. Seguindo o mesmo padrão da Camada 2 (`.github/workflows/cd-aws.yml`), a especificação exata da revisão `2` foi re-registrada como revisão ativa `lacrei-saude-api-prod:4` apontando para a tag imutável `c597dde5897fbc83d487afe063ed711026683942` antes da execução do `aws ecs update-service`.
@@ -228,3 +228,15 @@ Em `2026-12-18`, foi executado um drill real completo de rollback e roll-forward
 | Fim do drill (estável) | `2026-12-18T20:00:36Z` | `aws ecs wait services-stable` concluído em `176s` (`rolloutState = COMPLETED`, `runningCount = 1`) | `GET /health` -> `HTTP 200` com `"version": "8176ecdd767e94747b85748e5e976af2cdf79285"`; `GET /health/ready` -> `HTTP 200` com `"probe": "readiness"` e `"db_latency_ms": 0.27` |
 
 - **Duração total do ciclo completo (rollback + validação + roll-forward):** `339.5` segundos (aproximadamente `5` minutos e `40` segundos), com disponibilidade contínua (`HTTP 200`) em todas as verificações externas via CloudFront.
+
+## 9. Validação do ambiente atual
+
+Em 18/12/2026 (horário de Brasília), o ambiente foi reprovisionado na região `us-east-2` em um projeto AWS com plano gratuito ativo. O Terraform concluiu a criação do ECR e dos demais 39 recursos.
+
+- Endpoint HTTPS atual: [https://d296feorw1rp5n.cloudfront.net](https://d296feorw1rp5n.cloudfront.net).
+- Imagem ECR: `91f860e96e9d9cb3bdb9da264308e4593c283cb3`, digest `sha256:4be5c002d6096d7886d7e3aa58bd7dd62187df9e4bdb39d4618ebfe8080b47eb`.
+- ECS: revisão `lacrei-saude-api-prod:1`, uma task em execução, rollout `COMPLETED`; Target Group `healthy`.
+- CloudFront: distribuição `E36CHGW3YNMEUO`, estado `Deployed`.
+- Todos os quatro endpoints retornaram HTTP `200` por HTTPS; acesso direto à origem ALB retornou HTTP `403`.
+- O `X-Request-ID` `75d1e2c444f6428ba02eef3ed78778b0` retornado por `/health` foi localizado nos logs JSON da aplicação, com `duration_ms` e `client_ip_masked`.
+- Os três alarmes CloudWatch estavam em estado `OK`. O tópico SNS está provisionado; o orçamento e a assinatura de e-mail dependem de preencher `var.alert_email`.

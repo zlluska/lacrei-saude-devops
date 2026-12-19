@@ -289,13 +289,13 @@ Acionado manualmente via `workflow_dispatch` (evitando custos acidentais em AWS 
 
 ### Passo a Passo para Provisionar (Turn-Key no Windows com Docker)
 
-Os scripts em `scripts/` executam `hashicorp/terraform:1.10` e `amazon/aws-cli` em containers Docker (aproveitando também a AWS CLI v2 local quando instalada), aceitando sessões temporárias do `aws login` (perfil padrão `lacrei-devops`, exportado em memória via `aws configure export-credentials`), `$HOME\.aws` ou variáveis `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` e `AWS_REGION` (padrão `us-east-2`).
+Os scripts em `scripts/` executam `hashicorp/terraform:1.10` e `amazon/aws-cli` em containers Docker (aproveitando também a AWS CLI v2 local quando instalada), aceitando sessões temporárias do `aws login` (perfil padrão `lacrei-free`, exportado em memória via `aws configure export-credentials`), `$HOME\.aws` ou variáveis `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` e `AWS_REGION` (padrão `us-east-2`).
 
-1. **Autentique suas credenciais AWS localmente** (por exemplo `aws login --profile lacrei-devops`, `$HOME\.aws\credentials` ou variáveis de ambiente da sessão PowerShell) e garanta que o Docker Desktop esteja em execução.
+1. **Autentique suas credenciais AWS localmente** (por exemplo `aws login --profile lacrei-free`, `$HOME\.aws\credentials` ou variáveis de ambiente da sessão PowerShell), confirme a identidade e o plano do projeto AWS e garanta que o Docker Desktop esteja em execução.
 2. **Execute o deploy completo com um comando:**
 
 ```powershell
-.\scripts\deploy-aws.ps1 -AwsRegion "us-east-2" -AwsProfile "lacrei-devops"
+.\scripts\deploy-aws.ps1 -AwsRegion "us-east-2" -AwsProfile "lacrei-free"
 ```
 
 O script executa automaticamente:
@@ -324,22 +324,23 @@ aws secretsmanager put-secret-value \
 - **Destruição obrigatória após testes ou avaliação:** execute o script abaixo assim que terminar de validar o ambiente em nuvem (o segredo no Secrets Manager usa `recovery_window_in_days = 0` e o ECR usa `force_delete = true` para garantir remoção de 100% dos recursos):
 
 ```powershell
-.\scripts\destroy-aws.ps1 -AwsRegion "us-east-2" -AwsProfile "lacrei-devops"
+.\scripts\destroy-aws.ps1 -AwsRegion "us-east-2" -AwsProfile "lacrei-free"
 ```
 
 ## Ambiente Publicado na AWS (us-east-2)
 
-O ambiente de produção foi provisionado e validado na região `us-east-2` com TLS via Amazon CloudFront, política de cabeçalhos de segurança na borda, container endurecido (`readonlyRootFilesystem = true`) e proteção de origem no Application Load Balancer:
+O ambiente de produção foi reprovisionado e validado em 18/12/2026 na região `us-east-2`, em um projeto AWS com plano gratuito ativo. A infraestrutura utiliza TLS via Amazon CloudFront, política de cabeçalhos de segurança na borda, container endurecido (`readonlyRootFilesystem = true`) e proteção de origem no Application Load Balancer:
 
-- **URL base HTTPS (CloudFront):** [https://d1gsfjheyyzumf.cloudfront.net](https://d1gsfjheyyzumf.cloudfront.net) (distribuição `E2E8726WP9VTQ4`, status `Deployed`, `ResponseHeadersPolicyId = 69255d60-efed-4415-b697-4e2b51e2a1c5`)
-- **Endpoint `GET /`:** `HTTP 200` com metadados operacionais e `version: "8176ecdd767e94747b85748e5e976af2cdf79285"`
-- **Endpoint público HTTPS (`GET /health`):** [https://d1gsfjheyyzumf.cloudfront.net/health](https://d1gsfjheyyzumf.cloudfront.net/health) retornando `HTTP 200` com `{"status": "ok", "service": "lacrei-saude-devops-api", "version": "8176ecdd767e94747b85748e5e976af2cdf79285", "checks": {"database": "ok"}}` e cabeçalhos `X-Request-ID`, `Strict-Transport-Security: max-age=31536000; includeSubDomains`, `Cache-Control: no-store`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` e `Permissions-Policy`
-- **Probes dedicados (`GET /health/live` e `GET /health/ready`):** `/health/live` retornando `HTTP 200` (`"probe": "liveness"`) e `/health/ready` retornando `HTTP 200` (`"probe": "readiness"`, `"db_latency_ms": 0.27`)
-- **Proteção do ALB (`X-Origin-Verify`):** requisições HTTP diretas ao DNS do ALB (`http://lacrei-saude-api-prod-alb-312763758.us-east-2.elb.amazonaws.com/health`) sem o cabeçalho secreto retornam `HTTP 403 Forbidden`
-- **ECS Fargate e Target Group:** cluster `lacrei-saude-api-prod-cluster`, serviço `lacrei-saude-api-prod-service`, revisão `lacrei-saude-api-prod:3` (`desiredCount = 1`, `runningCount = 1`, `rolloutState = COMPLETED`) e Target Group com estado `healthy`
+- **URL base HTTPS (CloudFront):** [https://d296feorw1rp5n.cloudfront.net](https://d296feorw1rp5n.cloudfront.net) (distribuição `E36CHGW3YNMEUO`, status `Deployed`, `ResponseHeadersPolicyId = ecf40323-eb10-46d5-83d7-ed819fd0ff0d`)
+- **Endpoint `GET /`:** `HTTP 200` com metadados operacionais e `version: "91f860e96e9d9cb3bdb9da264308e4593c283cb3"`
+- **Endpoint público HTTPS (`GET /health`):** [https://d296feorw1rp5n.cloudfront.net/health](https://d296feorw1rp5n.cloudfront.net/health) retornando `HTTP 200` com `{"status": "ok", "service": "lacrei-saude-devops-api", "version": "91f860e96e9d9cb3bdb9da264308e4593c283cb3", "checks": {"database": "ok"}}` e cabeçalhos `X-Request-ID`, `Strict-Transport-Security: max-age=31536000; includeSubDomains`, `Cache-Control: no-store`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` e `Permissions-Policy`
+- **Probes dedicados:** [`/health/live`](https://d296feorw1rp5n.cloudfront.net/health/live) retornando `HTTP 200` (`"probe": "liveness"`) e [`/health/ready`](https://d296feorw1rp5n.cloudfront.net/health/ready) retornando `HTTP 200` (`"probe": "readiness"`, `"db_latency_ms": 0.3` durante a validação)
+- **Proteção do ALB (`X-Origin-Verify`):** requisições HTTP diretas ao DNS do ALB sem o cabeçalho secreto retornaram `HTTP 403 Forbidden`
+- **ECS Fargate e Target Group:** cluster `lacrei-saude-api-prod-cluster`, serviço `lacrei-saude-api-prod-service`, revisão `lacrei-saude-api-prod:1` (`desiredCount = 1`, `runningCount = 1`, `rolloutState = COMPLETED`) e Target Group com estado `healthy`
+- **Imagem imutável ECR:** SHA `91f860e96e9d9cb3bdb9da264308e4593c283cb3`, digest `sha256:4be5c002d6096d7886d7e3aa58bd7dd62187df9e4bdb39d4618ebfe8080b47eb`
 - **IAM OIDC para GitHub Actions:** provedor OIDC e role `lacrei-saude-api-prod-github-actions-role` provisionados com `create_github_oidc = true`
 - **Observabilidade em tempo real:** logs JSON de linha única ativos no CloudWatch Logs (`/ecs/lacrei-saude-api-prod`) contendo `request_id`, `version`, `duration_ms` e `client_ip_masked` mascarado conforme LGPD
-- **Drill real de rollback e roll-forward executado em `us-east-2`:** ciclo completo entre `lacrei-saude-api-prod:3` (`8176ecdd767e94747b85748e5e976af2cdf79285`), rollback para `lacrei-saude-api-prod:4` (especificação da revisão `2` com imagem `c597dde5897fbc83d487afe063ed711026683942`) e roll-forward de volta para `lacrei-saude-api-prod:3`, executado entre `2026-12-18T19:54:57Z` e `2026-12-18T20:00:36Z` (`339.5s` totais) com `HTTP 200` contínuo e zero downtime (detalhes completos em [docs/RUNBOOK.md](docs/RUNBOOK.md))
+- **Drill real de rollback e roll-forward executado no ambiente anterior em `us-east-2`:** ciclo completo entre `lacrei-saude-api-prod:3` (`8176ecdd767e94747b85748e5e976af2cdf79285`), rollback para `lacrei-saude-api-prod:4` (especificação da revisão `2` com imagem `c597dde5897fbc83d487afe063ed711026683942`) e roll-forward de volta para `lacrei-saude-api-prod:3`, executado entre `2026-12-18T19:54:57Z` e `2026-12-18T20:00:36Z` (`339.5s` totais) com `HTTP 200` contínuo e zero downtime. A infraestrutura anterior foi descomissionada para controle de custos (detalhes em [docs/RUNBOOK.md](docs/RUNBOOK.md)).
 
 ## Monitoramento, Alertas e FinOps (Diferenciais)
 

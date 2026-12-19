@@ -24,6 +24,7 @@ media/
 .DS_Store
 Thumbs.db
 AGENTS.md
+HANDOFF.md
 
 # Terraform
 .terraform/
