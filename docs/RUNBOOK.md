@@ -240,3 +240,20 @@ Em 18/12/2026 (horário de Brasília), o ambiente foi reprovisionado na região 
 - Todos os quatro endpoints retornaram HTTP `200` por HTTPS; acesso direto à origem ALB retornou HTTP `403`.
 - O `X-Request-ID` `75d1e2c444f6428ba02eef3ed78778b0` retornado por `/health` foi localizado nos logs JSON da aplicação, com `duration_ms` e `client_ip_masked`.
 - Os três alarmes CloudWatch estavam em estado `OK`. O tópico SNS está provisionado; o orçamento e a assinatura de e-mail dependem de preencher `var.alert_email`.
+
+## 10. Validação do pipeline CD no ambiente atual
+
+Após o provisionamento inicial, foram realizadas três execuções bem-sucedidas do workflow `cd-aws.yml` na branch `main` em 18/12/2026, horário de Brasília.
+
+| Ação | Evidência | Revisão e imagem |
+| --- | --- | --- |
+| Deploy real por GitHub Actions e OIDC | [Run 50428764223](https://github.com/zlluska/lacrei-saude-devops/actions/runs/50428764223) | `:2`, `aff8aeb37690608d2bfcd7c991b88f9c8a9747fb` |
+| Rollback | [Run 50429343889](https://github.com/zlluska/lacrei-saude-devops/actions/runs/50429343889) | `:3`, `91f860e96e9d9cb3bdb9da264308e4593c283cb3` |
+| Roll-forward com imagem imutável existente | [Run 50429909929](https://github.com/zlluska/lacrei-saude-devops/actions/runs/50429909929) | `:4`, `aff8aeb37690608d2bfcd7c991b88f9c8a9747fb` |
+
+- O primeiro run apresentou uma falha de `sts:AssumeRoleWithWebIdentity`. O CloudTrail mostrou que o token usa identificadores imutáveis do proprietário e do repositório. A trust policy passou a exigir esse subject e a branch `main`, com `aud = sts.amazonaws.com`.
+- A role recebeu leitura `ecr:DescribeImages` apenas no ECR do projeto. O workflow atualiza `APP_VERSION` junto com a imagem e confirma a revisão ativa do ECS após o waiter, detectando eventuais rollbacks automáticos.
+- O rollback retornou a versão anterior em `/health`. O roll-forward reutilizou a tag ECR já publicada, pulando o build e o push. As verificações HTTP amostradas durante ambas as transições retornaram 200.
+- Estado final: revisão `lacrei-saude-api-prod:4`, `runningCount = 1`, `pendingCount = 0`, `rolloutState = COMPLETED`, target `healthy` e quatro endpoints HTTPS com HTTP 200 e SHA `aff8aeb37690608d2bfcd7c991b88f9c8a9747fb`.
+
+Os commits de documentação posteriores à implantação registram a evidência operacional. A versão da API corresponde ao SHA da imagem efetivamente implantada. Ao executar Terraform novamente, use o SHA desejado para evitar retornar involuntariamente à revisão inicial; o CD gerencia as revisões posteriores à inicialização da stack.

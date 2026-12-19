@@ -332,15 +332,27 @@ aws secretsmanager put-secret-value \
 O ambiente de produção foi reprovisionado e validado em 18/12/2026 na região `us-east-2`, em um projeto AWS com plano gratuito ativo. A infraestrutura utiliza TLS via Amazon CloudFront, política de cabeçalhos de segurança na borda, container endurecido (`readonlyRootFilesystem = true`) e proteção de origem no Application Load Balancer:
 
 - **URL base HTTPS (CloudFront):** [https://d296feorw1rp5n.cloudfront.net](https://d296feorw1rp5n.cloudfront.net) (distribuição `E36CHGW3YNMEUO`, status `Deployed`, `ResponseHeadersPolicyId = ecf40323-eb10-46d5-83d7-ed819fd0ff0d`)
-- **Endpoint `GET /`:** `HTTP 200` com metadados operacionais e `version: "91f860e96e9d9cb3bdb9da264308e4593c283cb3"`
-- **Endpoint público HTTPS (`GET /health`):** [https://d296feorw1rp5n.cloudfront.net/health](https://d296feorw1rp5n.cloudfront.net/health) retornando `HTTP 200` com `{"status": "ok", "service": "lacrei-saude-devops-api", "version": "91f860e96e9d9cb3bdb9da264308e4593c283cb3", "checks": {"database": "ok"}}` e cabeçalhos `X-Request-ID`, `Strict-Transport-Security: max-age=31536000; includeSubDomains`, `Cache-Control: no-store`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` e `Permissions-Policy`
+- **Endpoint `GET /`:** `HTTP 200` com metadados operacionais e `version: "aff8aeb37690608d2bfcd7c991b88f9c8a9747fb"`
+- **Endpoint público HTTPS (`GET /health`):** [https://d296feorw1rp5n.cloudfront.net/health](https://d296feorw1rp5n.cloudfront.net/health) retornando `HTTP 200` com `{"status": "ok", "service": "lacrei-saude-devops-api", "version": "aff8aeb37690608d2bfcd7c991b88f9c8a9747fb", "checks": {"database": "ok"}}` e cabeçalhos `X-Request-ID`, `Strict-Transport-Security: max-age=31536000; includeSubDomains`, `Cache-Control: no-store`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` e `Permissions-Policy`
 - **Probes dedicados:** [`/health/live`](https://d296feorw1rp5n.cloudfront.net/health/live) retornando `HTTP 200` (`"probe": "liveness"`) e [`/health/ready`](https://d296feorw1rp5n.cloudfront.net/health/ready) retornando `HTTP 200` (`"probe": "readiness"`, `"db_latency_ms": 0.3` durante a validação)
 - **Proteção do ALB (`X-Origin-Verify`):** requisições HTTP diretas ao DNS do ALB sem o cabeçalho secreto retornaram `HTTP 403 Forbidden`
-- **ECS Fargate e Target Group:** cluster `lacrei-saude-api-prod-cluster`, serviço `lacrei-saude-api-prod-service`, revisão `lacrei-saude-api-prod:1` (`desiredCount = 1`, `runningCount = 1`, `rolloutState = COMPLETED`) e Target Group com estado `healthy`
-- **Imagem imutável ECR:** SHA `91f860e96e9d9cb3bdb9da264308e4593c283cb3`, digest `sha256:4be5c002d6096d7886d7e3aa58bd7dd62187df9e4bdb39d4618ebfe8080b47eb`
+- **ECS Fargate e Target Group:** cluster `lacrei-saude-api-prod-cluster`, serviço `lacrei-saude-api-prod-service`, revisão `lacrei-saude-api-prod:4` (`desiredCount = 1`, `runningCount = 1`, `rolloutState = COMPLETED`) e Target Group com estado `healthy`
+- **Imagem imutável ECR:** SHA `aff8aeb37690608d2bfcd7c991b88f9c8a9747fb`, digest `sha256:736f6c6c5e04c6cc0a57c9a2e6bbfb3ad98f34b60b8b9576363a27c712e69c5c`
 - **IAM OIDC para GitHub Actions:** provedor OIDC e role `lacrei-saude-api-prod-github-actions-role` provisionados com `create_github_oidc = true`
 - **Observabilidade em tempo real:** logs JSON de linha única ativos no CloudWatch Logs (`/ecs/lacrei-saude-api-prod`) contendo `request_id`, `version`, `duration_ms` e `client_ip_masked` mascarado conforme LGPD
 - **Drill real de rollback e roll-forward executado no ambiente anterior em `us-east-2`:** ciclo completo entre `lacrei-saude-api-prod:3` (`8176ecdd767e94747b85748e5e976af2cdf79285`), rollback para `lacrei-saude-api-prod:4` (especificação da revisão `2` com imagem `c597dde5897fbc83d487afe063ed711026683942`) e roll-forward de volta para `lacrei-saude-api-prod:3`, executado entre `2026-12-18T19:54:57Z` e `2026-12-18T20:00:36Z` (`339.5s` totais) com `HTTP 200` contínuo e zero downtime. A infraestrutura anterior foi descomissionada para controle de custos (detalhes em [docs/RUNBOOK.md](docs/RUNBOOK.md)).
+
+### Validação do CD via GitHub Actions no ambiente atual
+
+O ambiente atual passou por um novo ciclo real de deploy, rollback e roll-forward em 18/12/2026 (horário de Brasília), com autenticação AWS OIDC sem chaves de acesso estáticas. O commit implantado passou na [CI com SBOM CycloneDX](https://github.com/zlluska/lacrei-saude-devops/actions/runs/50428374638).
+
+| Execução | Revisão ECS | Resultado |
+| --- | --- | --- |
+| [Deploy via OIDC](https://github.com/zlluska/lacrei-saude-devops/actions/runs/50428764223) | `:2` | Imagem `aff8aeb...` construída, publicada e implantada |
+| [Rollback via ECR](https://github.com/zlluska/lacrei-saude-devops/actions/runs/50429343889) | `:3` | Imagem anterior `91f860e...` validada e restaurada |
+| [Roll-forward com reutilização de tag](https://github.com/zlluska/lacrei-saude-devops/actions/runs/50429909929) | `:4` | Imagem `aff8aeb...` reutilizada e serviço estabilizado |
+
+As três execuções finalizaram com sucesso. Todas as amostras de `/health` durante as transições de rollback e roll-forward retornaram HTTP 200, e a versão retornada acompanhou a troca de imagens. Os quatro endpoints foram novamente verificados na revisão final. A documentação complementar está disponível no [Notion público](https://excellent-protest-d95.notion.site/Desafio-T-cnico-DevOps-Lacrei-Sa-de-Runbook-e-Documenta-o-Complementar-43a7220889388195bf1ac018c9b82850).
 
 ## Monitoramento, Alertas e FinOps (Diferenciais)
 
