@@ -21,6 +21,10 @@ permissions:
   id-token: write
   contents: read
 
+concurrency:
+  group: cd-aws-ecs
+  cancel-in-progress: false
+
 env:
   AWS_REGION: ${{ vars.AWS_REGION || 'us-east-2' }}
   ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'lacrei-saude-api-prod' }}
@@ -63,12 +67,26 @@ jobs:
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Set up Docker Buildx
+      - name: Check whether the immutable deploy image exists
         if: inputs.action == 'deploy'
+        id: deploy-tag
+        run: |
+          if RESULT=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=${{ github.sha }}" --output json 2>&1); then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Reusing existing immutable image for this commit."
+          elif [[ "$RESULT" == *ImageNotFoundException* ]]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$RESULT" >&2
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        if: inputs.action == 'deploy' && steps.deploy-tag.outputs.exists == 'false'
         uses: docker/setup-buildx-action@v3
 
       - name: Build and push immutable image to Amazon ECR
-        if: inputs.action == 'deploy'
+        if: inputs.action == 'deploy' && steps.deploy-tag.outputs.exists == 'false'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -119,6 +137,7 @@ jobs:
           task-definition: task-definition.json
           container-name: ${{ env.CONTAINER_NAME }}
           image: ${{ steps.resolve-image.outputs.image_uri }}
+          environment-variables: APP_VERSION=${{ steps.resolve-image.outputs.target_tag }}
 
       - name: Update ECS Fargate service and wait for stability
         run: |
@@ -136,6 +155,17 @@ jobs:
           aws ecs wait services-stable \
             --cluster "$ECS_CLUSTER" \
             --services "$ECS_SERVICE"
+
+          read -r ACTIVE_TASK_DEF ROLLOUT_STATE <<< "$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --query 'services[0].deployments[?status==`PRIMARY`].[taskDefinition,rolloutState] | [0]' \
+            --output text)"
+          if [ "$ACTIVE_TASK_DEF" != "$NEW_TASK_DEF_ARN" ] || [ "$ROLLOUT_STATE" != "COMPLETED" ]; then
+            echo "Expected $NEW_TASK_DEF_ARN, active $ACTIVE_TASK_DEF ($ROLLOUT_STATE)" >&2
+            exit 1
+          fi
+          echo "Deployment completed: $ACTIVE_TASK_DEF"
 
       - name: Notify Slack on deployment outcome
         if: always()
